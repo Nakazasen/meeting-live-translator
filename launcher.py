@@ -282,12 +282,17 @@ def main() -> int:
 
     active_dir = resolve_active_app_dir(install_root)
     if args.health_check:
+        if hasattr(sys.stdout, "reconfigure"):
+            try:
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
         if active_dir is None:
             print("HEALTH_CHECK_FAIL: No verified apps/<ver> found.")
             return 2
         manifest = json.loads((active_dir / "manifest.json").read_text(encoding="utf-8"))
         ok, detail = verify_manifest_files(active_dir, manifest)
-        print(f"HEALTH_CHECK={'OK' if ok else 'FAIL'}: {active_dir.name} · {detail}")
+        print(f"HEALTH_CHECK={'OK' if ok else 'FAIL'}: {active_dir.name} | {detail}")
         return 0 if ok else 3
 
     # Build launch command (packaged versioned exe if present, otherwise source pythonw)

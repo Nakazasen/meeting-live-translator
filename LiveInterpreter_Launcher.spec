@@ -10,7 +10,10 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', '_tkinter', 'customtkinter', 'numpy', 'faster_whisper'],
+    excludes=[
+        'tkinter', '_tkinter', 'customtkinter', 'numpy', 'faster_whisper',
+        'pytest', 'PIL', 'setuptools', 'pkg_resources', 'pygments', 'difflib',
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
