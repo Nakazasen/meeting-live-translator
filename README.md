@@ -9,6 +9,9 @@
   2. **`Loa`**: Thu trực tiếp âm thanh loa hệ thống qua Windows WASAPI Loopback thuần `ctypes`/`ole32.dll` (không cần cài driver ảo hay `pyaudiowpatch`), gửi Cloud STT **Groq `whisper-large-v3-turbo`** (dùng cho Zoom, Google Meet, video đào tạo...).
   3. **`Mic sống`**: Thu trực tiếp từ Micro máy tính để dịch **giao tiếp mặt đối mặt 2 chiều (`JP ↔ VI`)** — tự đo độ ồn nền phòng và lọc ảo giác khi im lặng.
   4. **`Offline`**: Dùng `faster-whisper` chạy cục bộ trên CPU làm nguồn STT dự phòng.
+- **Chế độ `Copilot Auto-Paste (0 API)` — bảo mật 100% nội bộ Microsoft 365:**
+  - Chọn **`Copilot Auto-Paste (0 API)`** ngay ở menu model góc dưới phải để không gọi bất kỳ API ngoài nào.
+  - Tự gom các câu phụ đề mới theo chu kỳ (`15s / 25s / 45s` hoặc `Thủ công`), tự chờ nếu Copilot đang trả lời (`Stop responding`) hoặc bạn đang gõ phím, tự dán + bấm Send vào **Microsoft Copilot App** hoặc **panel Copilot trong Teams**, rồi khôi phục lại cửa sổ trước đó và Clipboard.
 - **Đổi nóng đa model AI & tự dự phòng (failover):**
   - Hỗ trợ nhập API key ngay trên giao diện (**`⚙ API`**) cho **Groq**, **NVIDIA NIM**, và bất kỳ endpoint **OpenAI-Compatible** nào (DeepSeek, OpenRouter, OpenAI, Ollama, Command Code...).
   - Chuyển đổi tức thì giữa các model ngay ở góc dưới phải thanh trạng thái.

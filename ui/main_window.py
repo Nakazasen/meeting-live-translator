@@ -12,6 +12,7 @@ from typing import Optional
 
 import customtkinter as ctk
 
+from core.copilot_bridge import CopilotBatchDispatcher, discover_copilot_targets
 from core.settings_store import AppSettings, load_settings, save_settings
 from core.teams_caption_reader import CaptionCommitEvent, TeamsCaptionReader
 from core.transcript_logger import TranscriptLogger
@@ -45,6 +46,7 @@ ACCENT_GREEN_HOVER = "#238636"
 ACCENT_BLUE = "#58A6FF"
 ACCENT_AMBER = "#D29922"
 ACCENT_RED = "#F85149"
+COPILOT_MODE_LABEL = "Copilot Auto-Paste (0 API)"
 
 
 class LiveTranslatorWindow(ctk.CTk):
@@ -67,6 +69,9 @@ class LiveTranslatorWindow(ctk.CTk):
         self._closing = False
         self._last_rendered_speaker: str = ""
         self._audio_level: float = 0.0
+        self._copilot_mode: bool = False
+        self.copilot_dispatcher = CopilotBatchDispatcher(on_status=self._handle_copilot_status, interval_seconds=18)
+        self.copilot_dispatcher.start()
 
         self._configure_window()
         self._build_ui()
@@ -385,11 +390,83 @@ class LiveTranslatorWindow(ctk.CTk):
             command=lambda: self._switch_source_programmatic("Loa"),
         ).pack(side="left")
 
+        # ---- Collapsible Copilot Auto-Paste Control Bar (shown only in Copilot Auto-Paste mode) ----
+        self.copilot_bar = ctk.CTkFrame(
+            self, fg_color=BG_SURFACE, corner_radius=8, border_width=1, border_color="#1F6FEB"
+        )
+        self.copilot_bar.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 2))
+        self.copilot_bar.grid_remove()
+
+        ctk.CTkLabel(
+            self.copilot_bar, text="🤖 Đích:", font=("Segoe UI", 10.5, "bold"), text_color="#58A6FF"
+        ).pack(side="left", padx=(10, 4), pady=5)
+
+        self.copilot_target_menu = ctk.CTkOptionMenu(
+            self.copilot_bar,
+            values=["Tự động", "Copilot App"],
+            command=self._on_copilot_target_changed,
+            width=142,
+            height=24,
+            font=("Segoe UI", 10),
+            fg_color="#21262D",
+            button_color="#30363D",
+            dropdown_fg_color=BG_SURFACE,
+        )
+        self.copilot_target_menu.set("Tự động")
+        self.copilot_target_menu.pack(side="left", padx=(0, 3), pady=5)
+
+        ctk.CTkButton(
+            self.copilot_bar,
+            text="↻",
+            width=24,
+            height=24,
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#21262D",
+            hover_color="#30363D",
+            command=self._refresh_copilot_targets,
+        ).pack(side="left", padx=(0, 6), pady=5)
+
+        self.copilot_interval_menu = ctk.CTkOptionMenu(
+            self.copilot_bar,
+            values=["Tự gửi 15s", "Tự gửi 25s", "Tự gửi 45s", "Thủ công"],
+            command=self._on_copilot_interval_changed,
+            width=96,
+            height=24,
+            font=("Segoe UI", 10),
+            fg_color="#21262D",
+            button_color="#30363D",
+            dropdown_fg_color=BG_SURFACE,
+        )
+        self.copilot_interval_menu.set("Tự gửi 15s")
+        self.copilot_interval_menu.pack(side="left", padx=(0, 6), pady=5)
+
+        ctk.CTkButton(
+            self.copilot_bar,
+            text="🚀 Gửi ngay",
+            width=82,
+            height=24,
+            font=("Segoe UI", 10.5, "bold"),
+            fg_color=ACCENT_GREEN,
+            hover_color=ACCENT_GREEN_HOVER,
+            command=self._copilot_send_now,
+        ).pack(side="right", padx=(4, 8), pady=5)
+
+        ctk.CTkButton(
+            self.copilot_bar,
+            text="📋 Copy",
+            width=64,
+            height=24,
+            font=("Segoe UI", 10.5),
+            fg_color="#21262D",
+            hover_color="#30363D",
+            command=self._copilot_copy_now,
+        ).pack(side="right", padx=(4, 0), pady=5)
+
         # ---- Fixed-height Live Draft Footer + Model Switcher (zero layout shift!) ----
         footer = ctk.CTkFrame(
             self, fg_color=BG_DRAFT, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE, height=64
         )
-        footer.grid(row=2, column=0, sticky="ew", padx=10, pady=(4, 8))
+        footer.grid(row=3, column=0, sticky="ew", padx=10, pady=(4, 8))
         footer.grid_propagate(False)
         footer.grid_columnconfigure(0, weight=1)
 
@@ -506,9 +583,14 @@ class LiveTranslatorWindow(ctk.CTk):
                 self.translator = LiveTranslatorEngine(settings=self.settings, meeting_title="", domain_mode=domain)
                 self.logger = TranscriptLogger(self.transcripts_dir, meeting_title="Live_Session")
                 labels = self.translator.get_model_labels()
-                self._push_ui(("models_ready", labels or ["Chưa có API Key"], self.translator.get_preferred_label()))
-                if not self.translator.has_routes():
-                    self._push_ui(("status", "waiting", "Chưa có API Key — bấm '⚙ API' để nhập"))
+                all_choices = [COPILOT_MODE_LABEL] + labels
+                if self.settings.preferred_model == COPILOT_MODE_LABEL or not self.translator.has_routes():
+                    selected = COPILOT_MODE_LABEL
+                else:
+                    selected = self.translator.get_preferred_label()
+                self._push_ui(("models_ready", all_choices, selected))
+                if selected == COPILOT_MODE_LABEL:
+                    self._push_ui(("status", "connected", "Chế độ Copilot Auto-Paste (0 API ngoài)"))
                 else:
                     self._push_ui(("status", "connected", f"Sẵn sàng ({self.translator.active_route_label})"))
                 self._start_reader(self.app_state.source_mode)
@@ -623,8 +705,47 @@ class LiveTranslatorWindow(ctk.CTk):
     def _handle_draft(self, speaker: str, text: str) -> None:
         self._push_ui(("draft", speaker, text))
 
+    def _handle_copilot_status(self, message: str) -> None:
+        self._push_ui(("copilot_status", message))
+
     def _handle_caption_commit(self, evt: CaptionCommitEvent) -> None:
-        if self._closing or self.translator is None:
+        if self._closing:
+            return
+        # Zero-API Copilot Auto-Paste mode: display raw caption immediately and batch-dispatch to Copilot
+        if self._copilot_mode:
+            rec = UtteranceRecord(
+                uid=evt.uid,
+                time=evt.timestamp,
+                speaker=evt.speaker,
+                source=evt.text,
+                vi=evt.text,
+                source_lang="raw",
+                target_lang="raw",
+                provider="copilot_bridge",
+                model="auto-paste",
+                latency_ms=0,
+            )
+            if self.logger:
+                self.logger.log_entry(
+                    {
+                        "id": rec.uid,
+                        "time": rec.time,
+                        "speaker": rec.speaker,
+                        "source_lang": "raw",
+                        "target_lang": "vi",
+                        "source": rec.source,
+                        "vi": rec.vi,
+                        "model": "copilot-auto-paste",
+                        "latency_ms": 0,
+                    },
+                    is_update=evt.is_update,
+                )
+            self._push_ui(("record", rec, True))
+            if not evt.is_update:
+                self.copilot_dispatcher.enqueue(evt.timestamp, format_speaker_short(evt.speaker), evt.text)
+            return
+
+        if self.translator is None:
             return
         placeholder = UtteranceRecord(
             uid=evt.uid,
@@ -756,6 +877,18 @@ class LiveTranslatorWindow(ctk.CTk):
             if labels:
                 self.model_menu.configure(values=labels)
                 self.model_menu.set(selected)
+                self._apply_copilot_mode_ui(selected == COPILOT_MODE_LABEL)
+        elif kind == "copilot_status":
+            _, msg = ev
+            if self._copilot_mode:
+                self.meta_label.configure(text=msg[:72])
+        elif kind == "copilot_targets":
+            _, names = ev
+            values = ["Tự động"] + [n for n in names if n != "Tự động"]
+            self.copilot_target_menu.configure(values=values)
+            if self.copilot_dispatcher.target_label not in values:
+                self.copilot_target_menu.set("Tự động")
+                self.copilot_dispatcher.target_label = "Tự động"
         elif kind == "update_check_done":
             _, res = ev
             self._latest_update_check = res
@@ -834,10 +967,55 @@ class LiveTranslatorWindow(ctk.CTk):
         self.source_seg.set(label)
         self._on_source_changed(label)
 
+    def _apply_copilot_mode_ui(self, active: bool) -> None:
+        self._copilot_mode = active
+        self.copilot_dispatcher.enabled = active
+        if active:
+            self.copilot_bar.grid()
+            self._refresh_copilot_targets()
+            self.meta_label.configure(text="🤖 Copilot Auto-Paste (0 API) · Tự gom sub & dán vào Copilot")
+        else:
+            self.copilot_bar.grid_remove()
+
+    def _refresh_copilot_targets(self) -> None:
+        def _scan() -> None:
+            targets = discover_copilot_targets()
+            names = [t.label for t in targets]
+            self._push_ui(("copilot_targets", names))
+            if names:
+                self._push_ui(("copilot_status", f"🤖 Đã thấy {len(names)} cửa sổ Copilot: {', '.join(names[:2])}"))
+            else:
+                self._push_ui(("copilot_status", "⚠ Chưa thấy cửa sổ Copilot (mở app Copilot hoặc panel Copilot trong Teams)"))
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _on_copilot_target_changed(self, value: str) -> None:
+        self.copilot_dispatcher.target_label = value
+        self.meta_label.configure(text=f"🤖 Đích Copilot: {value}")
+
+    def _on_copilot_interval_changed(self, value: str) -> None:
+        if value == "Thủ công":
+            self.copilot_dispatcher.auto_send = False
+            self.meta_label.configure(text="🤖 Copilot: chế độ Thủ công (bấm 🚀 Gửi ngay hoặc 📋 Copy)")
+        else:
+            self.copilot_dispatcher.auto_send = True
+            sec = {"Tự gửi 15s": 15, "Tự gửi 25s": 25, "Tự gửi 45s": 45}.get(value, 18)
+            self.copilot_dispatcher.interval_seconds = sec
+            self.meta_label.configure(text=f"🤖 Copilot: tự gom & gửi mỗi {sec}s (khi Copilot rảnh)")
+
+    def _copilot_send_now(self) -> None:
+        threading.Thread(target=lambda: self.copilot_dispatcher.flush_now(ignore_idle_guard=True), daemon=True).start()
+
+    def _copilot_copy_now(self) -> None:
+        self.copilot_dispatcher.copy_pending_to_clipboard()
+
     def _on_model_changed(self, selected_label: str) -> None:
-        if selected_label == "Chưa có API Key":
-            self._open_api_settings()
+        if selected_label == COPILOT_MODE_LABEL:
+            self._apply_copilot_mode_ui(True)
+            self.settings.preferred_model = COPILOT_MODE_LABEL
+            save_settings(self.settings)
             return
+        self._apply_copilot_mode_ui(False)
         if self.translator is not None:
             applied = self.translator.set_preferred_by_label(selected_label)
             self.settings.preferred_model = applied
@@ -858,6 +1036,7 @@ class LiveTranslatorWindow(ctk.CTk):
 
     def _cleanup_resources_only(self) -> None:
         self._closing = True
+        self.copilot_dispatcher.stop()
         if self.reader:
             try:
                 self.reader.stop()
@@ -871,9 +1050,10 @@ class LiveTranslatorWindow(ctk.CTk):
         self.settings = new_settings
         if self.translator is not None:
             self.translator.reload_settings(new_settings)
-            labels = self.translator.get_model_labels()
-            self._push_ui(("models_ready", labels or ["Chưa có API Key"], self.translator.get_preferred_label()))
-            self.meta_label.configure(text=f"Đã lưu API Key · Model: {self.translator.get_preferred_label()}")
+            labels = [COPILOT_MODE_LABEL] + self.translator.get_model_labels()
+            selected = COPILOT_MODE_LABEL if self._copilot_mode else self.translator.get_preferred_label()
+            self._push_ui(("models_ready", labels, selected))
+            self.meta_label.configure(text=f"Đã lưu API Key · Model: {selected}")
         if self.app_state.source_mode in ("groq_audio", "live_mic"):
             self._reader_gen += 1
             gen = self._reader_gen
@@ -968,6 +1148,7 @@ class LiveTranslatorWindow(ctk.CTk):
     def _clear_conversation(self) -> None:
         self.app_state.records.clear()
         self.app_state.records_by_uid.clear()
+        self.copilot_dispatcher.clear_pending()
         if self.translator:
             self.translator.clear_context()
         self._rerender_all()
@@ -1002,6 +1183,7 @@ class LiveTranslatorWindow(ctk.CTk):
 
     def _on_close(self) -> None:
         self._closing = True
+        self.copilot_dispatcher.stop()
         if self.reader:
             try:
                 self.reader.stop()
