@@ -49,6 +49,19 @@ _HALLUCINATION_EXACT = {
     "hẹn gặp lại",
     "tạm biệt",
     "tạm biệt.",
+    "gracias",
+    "gracias.",
+    "merci",
+    "merci.",
+    "danke",
+    "danke.",
+    "you.",
+    "thanks for listening",
+    "thanks for listening.",
+    "thank you for listening",
+    "thank you for listening.",
+    "...",
+    "…",
 }
 
 _HALLUCINATION_SUBSTRINGS = (
@@ -61,10 +74,45 @@ _HALLUCINATION_SUBSTRINGS = (
     "mbc 뉴스",
     "theo dõi video",
     "đăng ký kênh",
+    "subtitles by",
+    "transcribed by",
+    "translated by",
 )
 
 _ACRONYM_NOISE_RE = re.compile(r"^([A-Za-z]\.){1,5}[A-Za-z]?\.?$")
 _BRACKET_ONLY_RE = re.compile(r"^[\[\(（【♪♫].{0,20}[\]\)）】♪♫]$")
+
+
+def _compute_mic_threshold(noise_floor: float) -> float:
+    """Adaptive RMS speech threshold sensitive to quiet laptop array mics without triggering on room hiss."""
+    return max(0.0075, min(0.045, max(0.0, noise_floor) * 3.5))
+
+
+def _normalize_speech_pcm(pcm_bytes: bytes, target_peak: float = 0.45, max_gain: float = 8.0) -> bytes:
+    """Apply gentle peak normalization to quiet voice chunks so STT recognizes soft/distant speech reliably."""
+    usable_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if usable_len < 2:
+        return pcm_bytes
+    arr = np.frombuffer(pcm_bytes[:usable_len], dtype=np.int16).astype(np.float32) / 32768.0
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak < 0.002 or peak >= target_peak:
+        return pcm_bytes[:usable_len]
+    gain = min(max_gain, target_peak / peak)
+    if gain <= 1.05:
+        return pcm_bytes[:usable_len]
+    boosted = np.clip(arr * gain * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    return boosted.tobytes()
+
+
+def _should_keep_whisper_segment(no_speech_prob: float, avg_logprob: float, compression_ratio: float) -> bool:
+    """Filter Whisper silence hallucinations while retaining soft Vietnamese/Japanese speech."""
+    if no_speech_prob > 0.72:
+        return False
+    if no_speech_prob > 0.50 and avg_logprob < -0.85:
+        return False
+    if avg_logprob < -1.20 or compression_ratio > 2.35:
+        return False
+    return True
 
 
 def _is_whisper_hallucination(text: str) -> bool:
@@ -115,7 +163,7 @@ class WasapiWhisperReader:
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
-        self._pcm_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=450)
+        self._pcm_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=1200)
         self._worker_thread: Optional[threading.Thread] = None
         self._speaker_thread: Optional[threading.Thread] = None
         self._backend: Optional[WasapiAudioBackend] = None
@@ -261,11 +309,11 @@ class WasapiWhisperReader:
 
         is_mic = self.audio_source == "microphone"
 
-        noise_floor = 0.008
+        noise_floor = 0.0015 if is_mic else 0.003
         if is_mic:
-            self.on_status("loading", "Đang đo độ ồn nền phòng (1 giây)...")
+            self.on_status("loading", "Đang đo độ ồn nền phòng (0.8 giây)...")
             cal_samples: List[float] = []
-            cal_end = time.monotonic() + 1.0
+            cal_end = time.monotonic() + 0.8
             while not self._stop_event.is_set() and time.monotonic() < cal_end:
                 try:
                     pcm = self._pcm_queue.get(timeout=0.1)
@@ -274,12 +322,15 @@ class WasapiWhisperReader:
                     pass
             if cal_samples:
                 cal_samples.sort()
-                noise_floor = cal_samples[int(len(cal_samples) * 0.75)]
+                # Use P25 (quiet gaps) capped at 0.015 so talking immediately at startup never poisons noise_floor
+                p25 = cal_samples[int(len(cal_samples) * 0.25)]
+                noise_floor = min(0.015, p25)
 
-        rms_threshold = max(0.026, min(0.09, noise_floor * 2.8)) if is_mic else 0.012
-        min_speech_sec = 0.9 if is_mic else 1.8
-        silence_break_sec = 0.75 if is_mic else 0.80
-        max_chunk_sec = 6.5
+        rms_threshold = _compute_mic_threshold(noise_floor) if is_mic else 0.008
+        min_speech_sec = 0.55 if is_mic else 1.5
+        silence_break_sec = 0.70 if is_mic else 0.80
+        max_chunk_sec = 7.5 if is_mic else 6.5
+        min_voiced_sec = 0.14 if is_mic else 0.18
 
         tag = "Groq Whisper-V3-Turbo" if self.stt_backend == "groq" else f"Whisper {self.whisper_model_name} (cục bộ)"
         if is_mic:
@@ -291,9 +342,9 @@ class WasapiWhisperReader:
 
         buf = bytearray()
         pre_roll = bytearray()
-        pre_roll_max = int(self.sample_rate * 2 * 0.25)
+        pre_roll_max = int(self.sample_rate * 2 * 0.30)
         speech_active = False
-        voiced_frames = 0
+        voiced_bytes = 0
         peak_rms = 0.0
         last_speech_ts = time.monotonic()
         chunk_start_ts = time.monotonic()
@@ -309,13 +360,13 @@ class WasapiWhisperReader:
             now = time.monotonic()
             if pcm:
                 rms = self._rms_int16(pcm)
-                if self.on_level and (now - last_level_emit >= 0.10):
+                if self.on_level and (now - last_level_emit >= 0.08):
                     last_level_emit = now
-                    rel = max(0.0, (rms - noise_floor * 1.2) / max(0.06, rms_threshold * 3.0))
-                    self.on_level(min(1.0, rel))
+                    raw_rel = max(0.0, (rms - noise_floor * 1.1) / max(0.025, rms_threshold * 5.0))
+                    self.on_level(min(1.0, math.sqrt(raw_rel)))
 
                 if rms >= rms_threshold:
-                    voiced_frames += 1
+                    voiced_bytes += len(pcm)
                     if not speech_active:
                         speech_active = True
                         peak_rms = rms
@@ -331,9 +382,11 @@ class WasapiWhisperReader:
                 elif speech_active:
                     buf.extend(pcm)
                 else:
-                    if is_mic and rms < rms_threshold * 0.7:
-                        noise_floor = noise_floor * 0.98 + rms * 0.02
-                        rms_threshold = max(0.026, min(0.09, noise_floor * 2.8))
+                    if is_mic and rms < rms_threshold * 0.85:
+                        # Track downward quickly if room gets quieter, upward gently
+                        alpha = 0.10 if rms < noise_floor else 0.015
+                        noise_floor = noise_floor * (1.0 - alpha) + rms * alpha
+                        rms_threshold = _compute_mic_threshold(noise_floor)
                     pre_roll.extend(pcm)
                     if len(pre_roll) > pre_roll_max:
                         del pre_roll[: len(pre_roll) - pre_roll_max]
@@ -346,19 +399,20 @@ class WasapiWhisperReader:
             should_flush = speech_active and (
                 (dur >= min_speech_sec and silence_dur >= silence_break_sec)
                 or dur >= max_chunk_sec
-                or (now - chunk_start_ts >= max_chunk_sec + 0.8 and dur >= 0.9)
+                or (now - chunk_start_ts >= max_chunk_sec + 0.8 and dur >= 0.6)
             )
 
             if should_flush:
                 raw_audio = bytes(buf)
                 captured_peak = peak_rms
-                captured_voiced = voiced_frames
+                captured_voiced_sec = voiced_bytes / bytes_per_sec
                 buf.clear()
                 speech_active = False
                 peak_rms = 0.0
-                voiced_frames = 0
-                if captured_voiced >= 5 and captured_peak >= rms_threshold * 1.25:
+                voiced_bytes = 0
+                if captured_voiced_sec >= min_voiced_sec and captured_peak >= rms_threshold * 1.15:
                     speaker = self._current_speaker_label()
+                    self.on_draft(speaker, "⏳ Đang nhận dạng giọng nói...")
                     self._transcribe_buffer(raw_audio, speaker)
                 else:
                     self.on_draft(
@@ -374,10 +428,11 @@ class WasapiWhisperReader:
     def _transcribe_buffer(self, pcm_bytes: bytes, speaker: str) -> None:
         if len(pcm_bytes) < int(self.sample_rate * 0.6):
             return
+        norm_pcm = _normalize_speech_pcm(pcm_bytes)
         text = ""
         try:
             if self.stt_backend == "groq":
-                wav_data = self._pcm_to_wav_bytes(pcm_bytes)
+                wav_data = self._pcm_to_wav_bytes(norm_pcm)
                 form = {
                     "model": "whisper-large-v3-turbo",
                     "response_format": "verbose_json",
@@ -403,7 +458,7 @@ class WasapiWhisperReader:
                         alp = float(seg.get("avg_logprob") or 0.0)
                         cr = float(seg.get("compression_ratio") or 1.0)
                         stxt = (seg.get("text") or "").strip()
-                        if nsp > 0.55 or alp < -0.95 or cr > 2.2:
+                        if not _should_keep_whisper_segment(nsp, alp, cr):
                             continue
                         if stxt and not _is_whisper_hallucination(stxt):
                             kept.append(stxt)
@@ -414,23 +469,24 @@ class WasapiWhisperReader:
             else:
                 if not self._local_model:
                     return
-                audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                audio = np.frombuffer(norm_pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 segments, _ = self._local_model.transcribe(
                     audio,
                     language=self.source_language if self.source_language != "auto" else None,
                     beam_size=1,
                     vad_filter=True,
-                    vad_parameters={"min_silence_duration_ms": 400, "threshold": 0.6},
-                    no_speech_threshold=0.55,
-                    log_prob_threshold=-0.90,
-                    compression_ratio_threshold=2.2,
+                    vad_parameters={"min_silence_duration_ms": 400, "threshold": 0.45},
+                    no_speech_threshold=0.72,
+                    log_prob_threshold=-1.20,
+                    compression_ratio_threshold=2.35,
                     condition_on_previous_text=False,
                 )
                 kept = []
                 for seg in segments:
-                    if getattr(seg, "no_speech_prob", 0.0) > 0.55:
-                        continue
-                    if getattr(seg, "avg_logprob", 0.0) < -0.90:
+                    nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+                    alp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+                    cr = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
+                    if not _should_keep_whisper_segment(nsp, alp, cr):
                         continue
                     stxt = (seg.text or "").strip()
                     if stxt and not _is_whisper_hallucination(stxt):

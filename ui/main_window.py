@@ -70,7 +70,7 @@ class LiveTranslatorWindow(ctk.CTk):
         self._last_rendered_speaker: str = ""
         self._audio_level: float = 0.0
         self._copilot_mode: bool = False
-        self.copilot_dispatcher = CopilotBatchDispatcher(on_status=self._handle_copilot_status, interval_seconds=18)
+        self.copilot_dispatcher = CopilotBatchDispatcher(on_status=self._handle_copilot_status, interval_seconds=15)
         self.copilot_dispatcher.start()
 
         self._configure_window()
@@ -501,7 +501,7 @@ class LiveTranslatorWindow(ctk.CTk):
             width=56,
             anchor="e",
         )
-        self.vu_label.grid(row=0, column=1, padx=(0, 12), pady=(6, 0))
+        self.vu_label.grid(row=0, column=1, sticky="e", padx=(0, 12), pady=(6, 0))
 
         self.meta_label = ctk.CTkLabel(
             footer,
@@ -880,10 +880,10 @@ class LiveTranslatorWindow(ctk.CTk):
                 self.vu_label.configure(text="")
             else:
                 bars = int(round(max(0.0, min(1.0, lvl)) * 6))
-                meter = "█" * bars + "░" * (6 - bars)
+                meter = "█" * bars + "▁" * (6 - bars)
                 self.vu_label.configure(
                     text=meter,
-                    text_color=ACCENT_GREEN if bars >= 1 else FG_DIM,
+                    text_color="#3FB950" if bars >= 1 else "#484F58",
                 )
         elif kind == "models_ready":
             _, labels, selected = ev
