@@ -151,17 +151,30 @@ class LiveTranslatorWindow(ctk.CTk):
         )
         self.status_label.grid(row=0, column=2, sticky="ew", padx=(0, 6))
 
+        self.copilot_btn = ctk.CTkButton(
+            row0,
+            text="Copilot",
+            width=58,
+            height=26,
+            font=("Segoe UI", 10.5, "bold"),
+            fg_color="#21262D",
+            hover_color="#30363D",
+            text_color="#A5D6FF",
+            command=self._toggle_copilot_button,
+        )
+        self.copilot_btn.grid(row=0, column=3, padx=(0, 3))
+
         self.layout_btn = ctk.CTkButton(
             row0,
             text="Ngang",
-            width=52,
+            width=50,
             height=26,
             font=("Segoe UI", 10.5),
             fg_color="#21262D",
             hover_color="#30363D",
             command=self._toggle_layout_mode,
         )
-        self.layout_btn.grid(row=0, column=3, padx=(0, 3))
+        self.layout_btn.grid(row=0, column=4, padx=(0, 3))
 
         self.update_btn = ctk.CTkButton(
             row0,
@@ -173,7 +186,7 @@ class LiveTranslatorWindow(ctk.CTk):
             hover_color="#30363D",
             command=self._open_update_dialog,
         )
-        self.update_btn.grid(row=0, column=4, padx=(0, 3))
+        self.update_btn.grid(row=0, column=5, padx=(0, 3))
 
         self.pin_btn = ctk.CTkButton(
             row0,
@@ -185,7 +198,7 @@ class LiveTranslatorWindow(ctk.CTk):
             hover_color="#115E59",
             command=self._toggle_pin,
         )
-        self.pin_btn.grid(row=0, column=5, padx=(0, 2))
+        self.pin_btn.grid(row=0, column=6, padx=(0, 2))
 
         self.zen_btn = ctk.CTkButton(
             row0,
@@ -198,7 +211,7 @@ class LiveTranslatorWindow(ctk.CTk):
             text_color=FG_MUTED,
             command=self._toggle_compact_toolbar,
         )
-        self.zen_btn.grid(row=0, column=6)
+        self.zen_btn.grid(row=0, column=7)
 
         # Row 1 (Collapsible controls — spacious, guaranteed fit inside 560px+)
         self.row1 = ctk.CTkFrame(self.top_bar, fg_color="transparent")
@@ -967,14 +980,33 @@ class LiveTranslatorWindow(ctk.CTk):
         self.source_seg.set(label)
         self._on_source_changed(label)
 
+    def _toggle_copilot_button(self) -> None:
+        if self._copilot_mode:
+            # Switch back to last active AI API model if available
+            fallback_label = (
+                self.translator.get_preferred_label()
+                if (self.translator is not None and self.translator.has_routes())
+                else COPILOT_MODE_LABEL
+            )
+            if fallback_label != COPILOT_MODE_LABEL:
+                self.model_menu.set(fallback_label)
+                self._on_model_changed(fallback_label)
+            else:
+                self._apply_copilot_mode_ui(False)
+        else:
+            self.model_menu.set(COPILOT_MODE_LABEL)
+            self._on_model_changed(COPILOT_MODE_LABEL)
+
     def _apply_copilot_mode_ui(self, active: bool) -> None:
         self._copilot_mode = active
         self.copilot_dispatcher.enabled = active
         if active:
+            self.copilot_btn.configure(text="Copilot ●", fg_color="#7C3AED", hover_color="#6D28D9", text_color="#FFFFFF")
             self.copilot_bar.grid()
             self._refresh_copilot_targets()
             self.meta_label.configure(text="🤖 Copilot Auto-Paste (0 API) · Tự gom sub & dán vào Copilot")
         else:
+            self.copilot_btn.configure(text="Copilot", fg_color="#21262D", hover_color="#30363D", text_color="#A5D6FF")
             self.copilot_bar.grid_remove()
 
     def _refresh_copilot_targets(self) -> None:
