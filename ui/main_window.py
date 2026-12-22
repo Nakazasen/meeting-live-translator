@@ -424,7 +424,7 @@ class LiveTranslatorWindow(ctk.CTk):
             footer,
             values=["Chưa có API Key"],
             command=self._on_model_changed,
-            width=162,
+            width=186,
             height=22,
             font=("Segoe UI", 10, "bold"),
             fg_color="#21262D",

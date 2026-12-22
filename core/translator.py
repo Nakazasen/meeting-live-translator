@@ -106,32 +106,32 @@ def build_routes_from_settings(settings: AppSettings) -> List[ProviderRoute]:
             )
         )
 
-    # 2. NVIDIA NIM
+    # 2. NVIDIA NIM (all verified live fast chat models < 1s warm latency)
     if settings.nvidia_api_key.strip():
         nim_base = (settings.nvidia_base_url.strip() or "https://integrate.api.nvidia.com/v1").rstrip("/")
         nim_url = nim_base if nim_base.endswith("/chat/completions") else f"{nim_base}/chat/completions"
-        routes.append(
-            ProviderRoute(
-                route_id="nim_qwen4",
-                label="NIM Qwen4-35B (~1s)",
-                name="nvidia_nim",
-                model="qwen/qwen4-35b-a3b",
-                url=nim_url,
-                api_key=settings.nvidia_api_key.strip(),
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        nim_key = settings.nvidia_api_key.strip()
+        nim_no_think = {"chat_template_kwargs": {"enable_thinking": False}}
+        nim_catalog = [
+            ("nim_ultra550", "NIM Ultra-550B (~0.7s)", "nvidia/nemotron-3-ultra-550b-a55b"),
+            ("nim_super120", "NIM Super-120B (~0.6s)", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+            ("nim_qwen4", "NIM Qwen4-35B (~0.7s)", "qwen/qwen4-35b-a3b"),
+            ("nim_omni30", "NIM Omni-30B (~0.6s)", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
+            ("nim_lightning30", "NIM Lightning-30B (~0.7s)", "nvidia/nemotron-3.5-lightning-30b-a3b"),
+            ("nim_laguna", "NIM Laguna-XS (~0.9s)", "poolside/laguna-xs-2.1"),
+        ]
+        for rid, lbl, mid in nim_catalog:
+            routes.append(
+                ProviderRoute(
+                    route_id=rid,
+                    label=lbl,
+                    name="nvidia_nim",
+                    model=mid,
+                    url=nim_url,
+                    api_key=nim_key,
+                    extra_body=nim_no_think,
+                )
             )
-        )
-        routes.append(
-            ProviderRoute(
-                route_id="nim_nemotron",
-                label="NIM Nemotron-30B",
-                name="nvidia_nim",
-                model="nvidia/nemotron-3.5-lightning-30b-a3b",
-                url=nim_url,
-                api_key=settings.nvidia_api_key.strip(),
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            )
-        )
 
     # 3. Groq
     if settings.groq_api_key.strip():
@@ -207,7 +207,12 @@ class LiveTranslatorEngine:
                         chosen = r.route_id
                         break
             if not chosen:
-                chosen = "nim_qwen4" if any(r.route_id == "nim_qwen4" for r in self._routes) else self._routes[0].route_id
+                for pref_id in ("custom_llm", "nim_ultra550", "nim_super120", "nim_qwen4"):
+                    if any(r.route_id == pref_id for r in self._routes):
+                        chosen = pref_id
+                        break
+            if not chosen:
+                chosen = self._routes[0].route_id
             self._preferred_route_id = chosen
             self.active_route_label = self._get_preferred_label_unlocked()
 

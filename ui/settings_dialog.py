@@ -68,7 +68,7 @@ class ApiSettingsDialog(ctk.CTkToplevel):
         self.groq_entry = self._secret_entry(sec_groq, "gsk_...", self.current_settings.groq_api_key)
 
         # ---- Section 2: NVIDIA NIM ----
-        sec_nim = self._card(body, "2. NVIDIA NIM API Key (Qwen4-35B ~1s, Nemotron-30B)")
+        sec_nim = self._card(body, "2. NVIDIA NIM API Key (Ultra-550B, Super-120B, Qwen4-35B, Omni-30B, Laguna)")
         self.nim_entry = self._secret_entry(sec_nim, "nvapi-...", self.current_settings.nvidia_api_key)
 
         # ---- Section 3: Custom OpenAI-Compatible ----
