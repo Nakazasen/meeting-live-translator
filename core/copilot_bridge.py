@@ -194,22 +194,34 @@ def _send_enter() -> None:
     user32.keybd_event(_VK_RETURN, 0, _KEYEVENTF_KEYUP, 0)
 
 
-def _find_copilot_editor_in_window(win):
-    """Locate the M365 Copilot chat editor inside a top-level window."""
+def _is_candidate_copilot_window(title: str) -> bool:
+    low = (title or "").lower()
+    if not low:
+        return False
+    # Always inspect dedicated Copilot app and Microsoft Teams windows; only inspect browsers if tab is Copilot
+    if "copilot" in low:
+        return True
+    if "microsoft teams" in low and not low.startswith("chat |"):
+        return True
+    return False
+
+
+def _find_copilot_editor_in_window(win, title: str = ""):
+    """Locate the M365 Copilot chat editor inside a top-level window quickly."""
     try:
         ed = win.EditControl(AutomationId=COPILOT_EDITOR_AUTOMATION_ID)
-        if ed.Exists(0.4, 0):
+        if ed.Exists(0.35, 0):
             return ed
     except Exception:
         pass
-    # Generic fallback for web Copilot / browser variants
-    for sub in ("Message Copilot", "Ask Copilot", "Ask anything"):
-        try:
-            ed = win.EditControl(SubName=sub)
-            if ed.Exists(0.25, 0):
-                return ed
-        except Exception:
-            continue
+    if "copilot" in (title or "").lower():
+        for sub in ("Message Copilot", "Ask Copilot", "Ask anything"):
+            try:
+                ed = win.EditControl(SubName=sub)
+                if ed.Exists(0.25, 0):
+                    return ed
+            except Exception:
+                continue
     return None
 
 
@@ -255,12 +267,10 @@ def discover_copilot_targets() -> List[CopilotTarget]:
         for win in root.GetChildren():
             try:
                 title = (win.Name or "").strip()
-                if not title:
+                if not _is_candidate_copilot_window(title):
                     continue
                 low = title.lower()
-                if not any(k in low for k in ("copilot", "microsoft teams", "microsoft edge", "google chrome")):
-                    continue
-                ed = _find_copilot_editor_in_window(win)
+                ed = _find_copilot_editor_in_window(win, title)
                 if ed is None:
                     continue
                 ed_name = (ed.Name or "").strip()
@@ -313,9 +323,9 @@ def paste_and_send_to_copilot(
         for win in root.GetChildren():
             try:
                 title = (win.Name or "").strip()
-                low = title.lower()
-                if not any(k in low for k in ("copilot", "microsoft teams", "microsoft edge", "google chrome")):
+                if not _is_candidate_copilot_window(title):
                     continue
+                low = title.lower()
                 if title == "Copilot":
                     lbl = "Copilot App"
                 elif "microsoft teams" in low:
@@ -325,7 +335,7 @@ def paste_and_send_to_copilot(
 
                 if target_label and target_label != "Tự động" and lbl != target_label:
                     continue
-                ed = _find_copilot_editor_in_window(win)
+                ed = _find_copilot_editor_in_window(win, title)
                 if ed is not None:
                     chosen_win = win
                     chosen_ed = ed
