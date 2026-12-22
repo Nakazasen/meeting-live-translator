@@ -62,15 +62,64 @@ def test_empty_flush_and_copy_always_emit_status(monkeypatch) -> None:
     assert not ok_copy
     assert statuses[-1] == msg_copy
 
-    # Fail-closed: if paste_and_send_to_copilot fails, queued lines are preserved
+    # Fail-closed: if send_to_copilot_session fails, queued lines are preserved
     import core.copilot_bridge as cb
 
-    monkeypatch.setattr(cb, "paste_and_send_to_copilot", lambda *a, **kw: (False, "Simulated failure"))
+    monkeypatch.setattr(
+        cb,
+        "send_to_copilot_session",
+        lambda *a, **kw: cb.CopilotSendResult(False, "Simulated failure", code="ERROR"),
+    )
     disp.enqueue("17:10:00", "Micro trực tiếp", "Xin chào")
     ok2, _ = disp.flush_now(ignore_idle_guard=True)
     assert not ok2
     assert disp.pending_count() == 1
     assert any("Simulated failure" in s for s in statuses)
+
+
+def test_dedicated_session_chat_pinning_and_draft_protection(monkeypatch) -> None:
+    import core.copilot_bridge as cb
+
+    calls = []
+
+    def fake_send(payload, **kwargs):
+        calls.append((payload, kwargs))
+        if len(calls) == 1:
+            return cb.CopilotSendResult(True, "Đã gửi sang Copilot App", chat_id="11111111-2222-3333-4444-555555555555", chat_title="Phiên dịch cuộc họp", code="OK")
+        if len(calls) == 2:
+            return cb.CopilotSendResult(False, "DRAFT_PROTECTED", chat_id="11111111-2222-3333-4444-555555555555", code="DRAFT_PROTECTED")
+        return cb.CopilotSendResult(True, "Đã gửi sang Copilot App", chat_id="11111111-2222-3333-4444-555555555555", chat_title="Phiên dịch cuộc họp", code="OK")
+
+    monkeypatch.setattr(cb, "send_to_copilot_session", fake_send)
+    statuses = []
+    disp = CopilotBatchDispatcher(on_status=statuses.append, interval_seconds=15)
+    disp.enabled = True
+
+    # Batch 1: no pinned chat yet -> initial prompt, pins returned UUID
+    disp.enqueue("17:20:00", "Speaker A", "こんにちは")
+    ok1, _ = disp.flush_now(ignore_idle_guard=True)
+    assert ok1
+    assert calls[0][1]["session_chat_id"] is None
+    assert "Cuộc trò chuyện mới" in calls[0][0]
+    assert disp.session_chat_id == "11111111-2222-3333-4444-555555555555"
+
+    # Batch 2: draft protected -> keeps queued line and preserves session_chat_id
+    disp.enqueue("17:20:20", "Speaker A", "次の議題です")
+    ok2, code2 = disp.flush_now(ignore_idle_guard=True)
+    assert not ok2 and code2 == "DRAFT_PROTECTED"
+    assert disp.pending_count() == 1
+    assert any("bản nháp" in s for s in statuses)
+
+    # Batch 3 (retry): passes pinned session_chat_id and continuation prompt
+    ok3, _ = disp.flush_now(ignore_idle_guard=True)
+    assert ok3
+    assert calls[2][1]["session_chat_id"] == "11111111-2222-3333-4444-555555555555"
+    assert "Tiếp tục dịch" in calls[2][0]
+    assert disp.pending_count() == 0
+
+    # Reset detaches pinned chat for next meeting
+    disp.reset_session_chat()
+    assert disp.session_chat_id is None
 
 
 def test_discover_installed_copilot_aumids_returns_list() -> None:

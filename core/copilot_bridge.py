@@ -15,18 +15,28 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import os
+import re
 import sys
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 COPILOT_EDITOR_AUTOMATION_ID = "m365-chat-editor-target-element"
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _STOP_BUTTON_KEYWORDS = ("stop responding", "stop generating", "cancel", "dừng phản hồi", "dừng tạo")
 _SEND_BUTTON_KEYWORDS = ("send", "submit", "gửi")
 
 DEFAULT_COPILOT_PROMPT = (
-    "Dịch sát nghĩa đoạn phụ đề cuộc họp sau sang tiếng Việt rõ ràng, ngắn gọn theo từng người nói "
+    "[Phiên dịch trực tiếp · Cuộc trò chuyện mới]\n"
+    "Bạn là thông dịch viên trực tiếp cho cuộc họp/hội thoại này. "
+    "Hãy ghi nhớ ngữ cảnh xuyên suốt cuộc trò chuyện này và dịch sát nghĩa đoạn phụ đề sau "
+    "sang tiếng Việt rõ ràng, ngắn gọn theo từng người nói "
     "(chỉ trả về bản dịch, giữ nguyên thuật ngữ kỹ thuật):"
+)
+
+FOLLOWUP_COPILOT_PROMPT = (
+    "[Tiếp tục dịch sát nghĩa đoạn phụ đề mới theo ngữ cảnh cuộc họp trên — "
+    "chỉ trả về bản dịch tiếng Việt, giữ nguyên thuật ngữ kỹ thuật:]"
 )
 
 
@@ -402,7 +412,123 @@ def _is_candidate_copilot_window(title: str) -> bool:
 
 
 _TREE_SCOPE_DESCENDANTS = 4
+_UIA_ARIA_PROPERTIES_ID = 30102
 _COPILOT_EDITOR_NAME_HINTS = ("message copilot", "ask copilot", "ask anything", "nhắn tin cho copilot")
+_NEW_CHAT_NAMES = ("new", "new chat", "cuộc trò chuyện mới", "trò chuyện mới")
+_EXPAND_SIDEBAR_NAMES = ("expand sidebar", "open navigation", "show sidebar", "mở thanh bên")
+
+
+@dataclass
+class CopilotChatLink:
+    chat_id: str
+    title: str
+    is_current: bool
+    control: object
+
+
+def _read_aria_properties(el) -> str:
+    try:
+        val = el.GetCurrentPropertyValue(_UIA_ARIA_PROPERTIES_ID)
+        return str(val or "").lower()
+    except Exception:
+        return ""
+
+
+def _scan_copilot_sidebar(auto, win) -> Tuple[Optional[object], List[CopilotChatLink], Optional[str]]:
+    """Inspect Copilot App sidebar via native C++ FindAll(Hyperlink): returns (new_link, chats, active_chat_id)."""
+    new_link = None
+    chats: List[CopilotChatLink] = []
+    active_chat_id: Optional[str] = None
+    try:
+        from uiautomation.uiautomation import _AutomationClient
+
+        uia = _AutomationClient.instance().IUIAutomation
+        cond_hl = uia.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, auto.ControlType.HyperlinkControl)
+        arr = win.Element.FindAll(_TREE_SCOPE_DESCENDANTS, cond_hl)
+        if not arr or arr.Length == 0:
+            return None, [], None
+        for i in range(arr.Length):
+            try:
+                el = arr.GetElement(i)
+                ctrl = auto.Control.CreateControlFromElement(el)
+                nm = (ctrl.Name or "").strip()
+                aid = (ctrl.AutomationId or "").strip()
+                nm_low = nm.lower()
+                if new_link is None and nm_low in _NEW_CHAT_NAMES:
+                    new_link = ctrl
+                if aid and _UUID_RE.match(aid):
+                    aria = _read_aria_properties(el)
+                    is_cur = "current=page" in aria
+                    if is_cur:
+                        active_chat_id = aid
+                    chats.append(CopilotChatLink(chat_id=aid, title=nm, is_current=is_cur, control=ctrl))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return new_link, chats, active_chat_id
+
+
+def _ensure_copilot_sidebar_open(auto, win) -> Tuple[Optional[object], List[CopilotChatLink], Optional[str]]:
+    """Return sidebar state; if collapsed (no New link / chats visible), invoke Expand sidebar in background."""
+    new_link, chats, active_id = _scan_copilot_sidebar(auto, win)
+    if new_link is not None or chats:
+        return new_link, chats, active_id
+    try:
+        from uiautomation.uiautomation import _AutomationClient
+
+        uia = _AutomationClient.instance().IUIAutomation
+        cond_btn = uia.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, auto.ControlType.ButtonControl)
+        for label in ("Expand sidebar", "Open navigation", "Show sidebar"):
+            cond_nm = uia.CreatePropertyCondition(auto.PropertyId.NameProperty, label)
+            el = win.Element.FindFirst(_TREE_SCOPE_DESCENDANTS, uia.CreateAndCondition(cond_btn, cond_nm))
+            if el:
+                btn = auto.Control.CreateControlFromElement(el)
+                inv = btn.GetInvokePattern()
+                if inv is not None:
+                    inv.Invoke()
+                    time.sleep(0.35)
+                    return _scan_copilot_sidebar(auto, win)
+    except Exception:
+        pass
+    return new_link, chats, active_id
+
+
+def _invoke_link_in_background(ctrl) -> bool:
+    """Invoke a Copilot Hyperlink/Button in background via UIA InvokePattern without stealing focus."""
+    try:
+        inv = ctrl.GetInvokePattern()
+        if inv is not None:
+            inv.Invoke()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _detect_new_session_chat_id(
+    auto,
+    win,
+    before_ids: set,
+    timeout: float = 5.0,
+) -> Tuple[Optional[str], str]:
+    """After sending batch #1 in a fresh Copilot chat, capture the newly assigned UUID in background."""
+    deadline = time.monotonic() + max(1.0, timeout)
+    while time.monotonic() < deadline:
+        time.sleep(0.55)
+        _, chats, active_id = _scan_copilot_sidebar(auto, win)
+        if active_id and active_id not in before_ids:
+            title = next((c.title for c in chats if c.chat_id == active_id), "")
+            return active_id, title
+        for c in chats:
+            if c.chat_id not in before_ids:
+                return c.chat_id, c.title
+    # Fallback: if active_id became set even if race saw it already
+    _, chats, active_id = _scan_copilot_sidebar(auto, win)
+    if active_id:
+        title = next((c.title for c in chats if c.chat_id == active_id), "")
+        return active_id, title
+    return None, ""
 
 
 def _find_copilot_editor_in_window(win, title: str = ""):
@@ -563,6 +689,15 @@ def _locate_copilot_window_and_editor(auto, target_label: str):
     return chosen_win, chosen_ed, chosen_label, chosen_hwnd
 
 
+@dataclass
+class CopilotSendResult:
+    ok: bool
+    message: str
+    chat_id: Optional[str] = None
+    chat_title: str = ""
+    code: str = ""  # "OK" | "BUSY" | "USER_USING_COPILOT" | "DRAFT_PROTECTED" | "ERROR"
+
+
 def paste_and_send_to_copilot(
     payload_text: str,
     *,
@@ -570,13 +705,43 @@ def paste_and_send_to_copilot(
     auto_submit: bool = True,
     restore_focus: bool = True,
     auto_launch: bool = True,
+    session_chat_id: Optional[str] = None,
+    ensure_dedicated_chat: bool = True,
+    allow_if_copilot_foreground: bool = True,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, str]:
-    """Paste `payload_text` into Microsoft Copilot chat input, verify paste landed, and optionally invoke Send."""
+    """Backwards-compatible wrapper returning `(ok, message)`."""
+    res = send_to_copilot_session(
+        payload_text,
+        target_label=target_label,
+        auto_submit=auto_submit,
+        restore_focus=restore_focus,
+        auto_launch=auto_launch,
+        session_chat_id=session_chat_id,
+        ensure_dedicated_chat=ensure_dedicated_chat,
+        allow_if_copilot_foreground=allow_if_copilot_foreground,
+        on_progress=on_progress,
+    )
+    return res.ok, res.message
+
+
+def send_to_copilot_session(
+    payload_text: str,
+    *,
+    target_label: str = "",
+    auto_submit: bool = True,
+    restore_focus: bool = True,
+    auto_launch: bool = True,
+    session_chat_id: Optional[str] = None,
+    ensure_dedicated_chat: bool = True,
+    allow_if_copilot_foreground: bool = True,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> CopilotSendResult:
+    """Paste & send into a dedicated Copilot conversation without polluting existing chats or hijacking active use."""
     if sys.platform != "win32":
-        return False, "Auto-Copilot chỉ hỗ trợ trên Windows."
+        return CopilotSendResult(False, "Auto-Copilot chỉ hỗ trợ trên Windows.", code="ERROR")
     if not (payload_text or "").strip():
-        return False, "Không có nội dung mới để gửi."
+        return CopilotSendResult(False, "Không có nội dung mới để gửi.", code="ERROR")
 
     import uiautomation as auto
 
@@ -587,42 +752,165 @@ def paste_and_send_to_copilot(
         if chosen_ed is None and auto_launch and (not target_label or target_label in ("Tự động", "Copilot App")):
             launched, launch_msg = launch_copilot_app(wait_timeout=10.0, on_progress=on_progress, _auto=auto)
             if not launched:
-                return False, launch_msg
-            # Re-resolve newly launched Copilot window
+                return CopilotSendResult(False, launch_msg, code="ERROR")
             chosen_win, chosen_ed, chosen_label, chosen_hwnd = _locate_copilot_window_and_editor(auto, "Copilot App")
             if chosen_ed is None:
                 chosen_win, chosen_ed, chosen_label, chosen_hwnd = _locate_copilot_window_and_editor(auto, "")
 
         if chosen_ed is None or chosen_win is None:
-            return False, "Chưa thấy khung chat Copilot (hãy mở app Copilot hoặc bật panel Copilot trong Teams)."
+            return CopilotSendResult(
+                False,
+                "Chưa thấy khung chat Copilot (hãy mở app Copilot hoặc bật panel Copilot trong Teams).",
+                code="ERROR",
+            )
+
+        # Guard A: Never hijack Copilot while the user is actively looking at / working in Copilot during auto-send
+        prev_hwnd = _get_foreground_hwnd()
+        if not allow_if_copilot_foreground and chosen_hwnd and prev_hwnd == chosen_hwnd:
+            return CopilotSendResult(
+                False,
+                "USER_USING_COPILOT",
+                chat_id=session_chat_id,
+                code="USER_USING_COPILOT",
+            )
+
+        is_copilot_app = chosen_label == "Copilot App" or chosen_label.startswith("Web:")
+        resolved_chat_id = session_chat_id
+        resolved_chat_title = ""
+        created_fresh_chat = False
+        before_chat_ids: set = set()
+
+        # ---- Dedicated Conversation Routing (100% in background via UIA InvokePattern before touching focus!) ----
+        if ensure_dedicated_chat and is_copilot_app:
+            new_link, chats, active_id = _ensure_copilot_sidebar_open(auto, chosen_win)
+            before_chat_ids = {c.chat_id for c in chats}
+
+            # Case 1: First batch of session -> must be in a brand-new blank chat, NEVER pollute user's current chat
+            if not resolved_chat_id:
+                existing_draft = _read_editor_text(chosen_ed)
+                if existing_draft:
+                    return CopilotSendResult(
+                        False,
+                        "DRAFT_PROTECTED",
+                        code="DRAFT_PROTECTED",
+                    )
+                if active_id is not None:
+                    if new_link is None:
+                        return CopilotSendResult(
+                            False,
+                            "Không tìm thấy nút New chat trong Copilot để tách phiên mới.",
+                            code="ERROR",
+                        )
+                    if on_progress:
+                        on_progress("🆕 Đang mở cuộc trò chuyện mới trên Copilot...")
+                    if not _invoke_link_in_background(new_link):
+                        return CopilotSendResult(False, "Không bấm được nút New chat trên Copilot.", code="ERROR")
+                    # Wait in background for fresh empty chat page to load
+                    deadline = time.monotonic() + 4.5
+                    while time.monotonic() < deadline:
+                        time.sleep(0.30)
+                        _, _, cur_id = _scan_copilot_sidebar(auto, chosen_win)
+                        fresh_ed = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                        if cur_id is None and fresh_ed is not None:
+                            chosen_ed = fresh_ed
+                            break
+                    else:
+                        fresh_ed = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                        if fresh_ed is not None:
+                            chosen_ed = fresh_ed
+                created_fresh_chat = True
+
+            # Case 2: Follow-up batch -> stay pinned to our dedicated `session_chat_id`!
+            else:
+                if active_id != resolved_chat_id:
+                    existing_draft = _read_editor_text(chosen_ed)
+                    if existing_draft:
+                        return CopilotSendResult(
+                            False,
+                            "DRAFT_PROTECTED",
+                            chat_id=resolved_chat_id,
+                            code="DRAFT_PROTECTED",
+                        )
+                    target_link = next((c for c in chats if c.chat_id == resolved_chat_id), None)
+                    if target_link is not None:
+                        resolved_chat_title = target_link.title
+                        if on_progress:
+                            on_progress(f"↩ Đang quay lại cuộc trò chuyện phiên dịch ({target_link.title[:28]})...")
+                        if not _invoke_link_in_background(target_link.control):
+                            return CopilotSendResult(
+                                False,
+                                "Không chuyển về được cuộc trò chuyện phiên dịch trong Copilot.",
+                                chat_id=resolved_chat_id,
+                                code="ERROR",
+                            )
+                        deadline = time.monotonic() + 4.0
+                        while time.monotonic() < deadline:
+                            time.sleep(0.30)
+                            _, _, cur_id = _scan_copilot_sidebar(auto, chosen_win)
+                            ed_now = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                            if cur_id == resolved_chat_id and ed_now is not None:
+                                chosen_ed = ed_now
+                                break
+                        else:
+                            ed_now = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                            if ed_now is not None:
+                                chosen_ed = ed_now
+                    else:
+                        # Dedicated thread was deleted by user -> cleanly start a fresh New chat instead of polluting random chat
+                        if active_id is not None and new_link is not None:
+                            if on_progress:
+                                on_progress("🆕 Phiên chat cũ không còn — đang mở cuộc trò chuyện Copilot mới...")
+                            _invoke_link_in_background(new_link)
+                            time.sleep(0.8)
+                            fresh_ed = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                            if fresh_ed is not None:
+                                chosen_ed = fresh_ed
+                        resolved_chat_id = None
+                        created_fresh_chat = True
+                else:
+                    matched = next((c for c in chats if c.chat_id == resolved_chat_id), None)
+                    if matched:
+                        resolved_chat_title = matched.title
 
         if is_copilot_busy_in_editor(chosen_ed):
-            return False, "BUSY"
+            return CopilotSendResult(False, "BUSY", chat_id=resolved_chat_id, chat_title=resolved_chat_title, code="BUSY")
 
-        prev_hwnd = _get_foreground_hwnd()
         prev_clip = get_clipboard_text()
-
         if not set_clipboard_text(payload_text):
-            return False, "Không thể ghi nội dung vào Clipboard Windows."
+            return CopilotSendResult(
+                False,
+                "Không thể ghi nội dung vào Clipboard Windows.",
+                chat_id=resolved_chat_id,
+                code="ERROR",
+            )
 
         try:
             before_text = _read_editor_text(chosen_ed)
+            # Final draft guard right before pasting
+            if before_text and ensure_dedicated_chat:
+                return CopilotSendResult(
+                    False,
+                    "DRAFT_PROTECTED",
+                    chat_id=resolved_chat_id,
+                    chat_title=resolved_chat_title,
+                    code="DRAFT_PROTECTED",
+                )
+
             pasted_ok = False
             for attempt in range(2):
                 _bring_window_to_front(chosen_hwnd, chosen_win)
-                time.sleep(0.14 if attempt == 0 else 0.22)
+                time.sleep(0.12 if attempt == 0 else 0.20)
                 if attempt == 0:
                     try:
                         chosen_ed.SetFocus()
                     except Exception:
                         _click_control_center(chosen_ed)
                 else:
-                    # Fallback on attempt 2: click directly inside editor + re-set clipboard
                     set_clipboard_text(payload_text)
                     _click_control_center(chosen_ed)
-                time.sleep(0.12)
+                time.sleep(0.10)
                 _send_ctrl_v()
-                time.sleep(0.30)
+                time.sleep(0.28)
 
                 after_text = _read_editor_text(chosen_ed)
                 if (after_text and after_text != before_text) or (not before_text and _find_enabled_send_button(chosen_ed) is not None):
@@ -630,7 +918,13 @@ def paste_and_send_to_copilot(
                     break
 
             if not pasted_ok:
-                return False, f"Không dán được nội dung vào {chosen_label} (cửa sổ chưa nhận focus)."
+                return CopilotSendResult(
+                    False,
+                    f"Không dán được nội dung vào {chosen_label} (cửa sổ chưa nhận focus).",
+                    chat_id=resolved_chat_id,
+                    chat_title=resolved_chat_title,
+                    code="ERROR",
+                )
 
             sent_method = "pasted"
             if auto_submit:
@@ -648,17 +942,38 @@ def paste_and_send_to_copilot(
                 if not invoked:
                     _send_enter()
                     sent_method = "sent (Enter)"
-                time.sleep(0.20)
-
-            return True, f"Đã gửi sang {chosen_label} ({sent_method})"
+                time.sleep(0.16)
         except Exception as exc:
-            return False, f"Lỗi gửi Copilot: {exc}"
+            return CopilotSendResult(
+                False,
+                f"Lỗi gửi Copilot: {exc}",
+                chat_id=resolved_chat_id,
+                chat_title=resolved_chat_title,
+                code="ERROR",
+            )
         finally:
+            # Restore user's active window & clipboard IMMEDIATELY before any sidebar polling!
             if restore_focus and prev_hwnd and prev_hwnd != chosen_hwnd:
                 _restore_foreground_hwnd(prev_hwnd)
             if prev_clip is not None:
-                time.sleep(0.08)
+                time.sleep(0.06)
                 set_clipboard_text(prev_clip)
+
+        # In background (user already back in their window!), capture the new dedicated chat UUID for follow-up batches
+        if auto_submit and created_fresh_chat and is_copilot_app and ensure_dedicated_chat:
+            new_id, new_title = _detect_new_session_chat_id(auto, chosen_win, before_chat_ids, timeout=5.0)
+            if new_id:
+                resolved_chat_id = new_id
+                resolved_chat_title = new_title
+
+        suffix = f" · [{resolved_chat_title[:24]}]" if resolved_chat_title else ""
+        return CopilotSendResult(
+            True,
+            f"Đã gửi sang {chosen_label}{suffix} ({sent_method})",
+            chat_id=resolved_chat_id,
+            chat_title=resolved_chat_title,
+            code="OK",
+        )
 
 
 def format_copilot_batch(lines: List[PendingCaptionLine], prompt_header: str = DEFAULT_COPILOT_PROMPT) -> str:
@@ -693,6 +1008,18 @@ class CopilotBatchDispatcher:
         self._thread: Optional[threading.Thread] = None
         self._sending = False
         self.total_batches_sent = 0
+        self.session_chat_id: Optional[str] = None
+        self.session_chat_title: str = ""
+        self._session_batch_count: int = 0
+
+    def reset_session_chat(self) -> None:
+        """Detach from the current Copilot conversation so the next batch starts a brand-new Copilot chat."""
+        with self._lock:
+            self.session_chat_id = None
+            self.session_chat_title = ""
+            self._session_batch_count = 0
+        if self.enabled:
+            self.on_status("🆕 Đã đặt phiên Copilot mới — lần gửi tới sẽ tự mở cuộc trò chuyện mới.")
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -770,39 +1097,60 @@ class CopilotBatchDispatcher:
                 msg = "⚠ Chưa có câu sub mới để gửi — hãy nói vào Mic hoặc bật Live Captions Teams."
                 self.on_status(msg)
                 return False, msg
+            cur_chat_id = self.session_chat_id
+            is_followup = self._session_batch_count > 0 and cur_chat_id is not None
             self._sending = True
 
         try:
-            if not ignore_idle_guard and idle_seconds_since_user_input() < 2.2:
-                self.on_status(f"🤖 Copilot: đợi bạn ngừng gõ ({len(batch)} câu đang chờ)...")
+            if not ignore_idle_guard and idle_seconds_since_user_input() < 3.0:
+                self.on_status(f"🤖 Copilot: đợi bạn ngừng thao tác ({len(batch)} câu đang chờ)...")
                 return False, "USER_TYPING"
 
-            payload = format_copilot_batch(batch)
-            ok, msg = paste_and_send_to_copilot(
+            header = FOLLOWUP_COPILOT_PROMPT if is_followup else DEFAULT_COPILOT_PROMPT
+            payload = format_copilot_batch(batch, prompt_header=header)
+            res = send_to_copilot_session(
                 payload,
                 target_label=self.target_label,
                 auto_submit=self.auto_submit,
                 restore_focus=True,
                 auto_launch=True,
+                session_chat_id=cur_chat_id,
+                ensure_dedicated_chat=True,
+                allow_if_copilot_foreground=ignore_idle_guard,
                 on_progress=self.on_status,
             )
-            if ok:
+            if res.ok:
                 with self._lock:
                     if from_pending:
                         # Drop only the lines we sent (keep any newly arrived lines during paste!)
                         self._pending = self._pending[len(batch) :]
+                    if res.chat_id:
+                        self.session_chat_id = res.chat_id
+                    if res.chat_title:
+                        self.session_chat_title = res.chat_title
                     self._last_flush_ts = time.monotonic()
                     self.total_batches_sent += 1
-                status = f"✅ {msg} ({len(batch)} câu · tổng {self.total_batches_sent} lượt)"
+                    self._session_batch_count += 1
+                status = f"✅ {res.message} ({len(batch)} câu · lượt {self._session_batch_count})"
                 self.on_status(status)
                 return True, status
 
-            if msg == "BUSY":
+            if res.code == "BUSY":
                 self.on_status(f"⏳ Copilot đang trả lời — giữ {len(batch)} câu chờ lượt sau...")
                 return False, "BUSY"
 
-            self.on_status(f"⚠ {msg}")
-            return False, msg
+            if res.code == "USER_USING_COPILOT":
+                self.on_status(f"⏸ Bạn đang dùng Copilot — giữ {len(batch)} câu (không cướp màn hình)...")
+                return False, "USER_USING_COPILOT"
+
+            if res.code == "DRAFT_PROTECTED":
+                self.on_status(
+                    f"⏸ Copilot đang có bản nháp chưa gửi ở chat khác — giữ {len(batch)} câu (tránh mất nháp)."
+                )
+                return False, "DRAFT_PROTECTED"
+
+            self.on_status(f"⚠ {res.message}")
+            return False, res.message
         finally:
             with self._lock:
                 self._sending = False

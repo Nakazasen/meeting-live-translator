@@ -411,14 +411,14 @@ class LiveTranslatorWindow(ctk.CTk):
         self.copilot_bar.grid_remove()
 
         ctk.CTkLabel(
-            self.copilot_bar, text="🤖 Đích:", font=("Segoe UI", 10.5, "bold"), text_color="#58A6FF"
-        ).pack(side="left", padx=(10, 4), pady=5)
+            self.copilot_bar, text="Đích:", font=("Segoe UI", 10.5, "bold"), text_color="#58A6FF"
+        ).pack(side="left", padx=(8, 3), pady=5)
 
         self.copilot_target_menu = ctk.CTkOptionMenu(
             self.copilot_bar,
             values=["Tự động", "Copilot App"],
             command=self._on_copilot_target_changed,
-            width=142,
+            width=114,
             height=24,
             font=("Segoe UI", 10),
             fg_color="#21262D",
@@ -431,19 +431,19 @@ class LiveTranslatorWindow(ctk.CTk):
         ctk.CTkButton(
             self.copilot_bar,
             text="↻",
-            width=24,
+            width=22,
             height=24,
             font=("Segoe UI", 11, "bold"),
             fg_color="#21262D",
             hover_color="#30363D",
             command=self._refresh_copilot_targets,
-        ).pack(side="left", padx=(0, 6), pady=5)
+        ).pack(side="left", padx=(0, 4), pady=5)
 
         self.copilot_interval_menu = ctk.CTkOptionMenu(
             self.copilot_bar,
             values=["Tự gửi 15s", "Tự gửi 25s", "Tự gửi 45s", "Thủ công"],
             command=self._on_copilot_interval_changed,
-            width=96,
+            width=88,
             height=24,
             font=("Segoe UI", 10),
             fg_color="#21262D",
@@ -451,29 +451,41 @@ class LiveTranslatorWindow(ctk.CTk):
             dropdown_fg_color=BG_SURFACE,
         )
         self.copilot_interval_menu.set("Tự gửi 15s")
-        self.copilot_interval_menu.pack(side="left", padx=(0, 6), pady=5)
+        self.copilot_interval_menu.pack(side="left", padx=(0, 4), pady=5)
 
         ctk.CTkButton(
             self.copilot_bar,
-            text="🚀 Gửi ngay",
-            width=82,
+            text="🚀 Gửi",
+            width=64,
             height=24,
             font=("Segoe UI", 10.5, "bold"),
             fg_color=ACCENT_GREEN,
             hover_color=ACCENT_GREEN_HOVER,
             command=self._copilot_send_now,
-        ).pack(side="right", padx=(4, 8), pady=5)
+        ).pack(side="right", padx=(3, 6), pady=5)
 
         ctk.CTkButton(
             self.copilot_bar,
             text="📋 Copy",
-            width=64,
+            width=54,
             height=24,
-            font=("Segoe UI", 10.5),
+            font=("Segoe UI", 10),
             fg_color="#21262D",
             hover_color="#30363D",
             command=self._copilot_copy_now,
-        ).pack(side="right", padx=(4, 0), pady=5)
+        ).pack(side="right", padx=(3, 0), pady=5)
+
+        ctk.CTkButton(
+            self.copilot_bar,
+            text="🆕 Mới",
+            width=56,
+            height=24,
+            font=("Segoe UI", 10),
+            fg_color="#21262D",
+            hover_color="#30363D",
+            text_color="#A5D6FF",
+            command=self._copilot_new_chat,
+        ).pack(side="right", padx=(3, 0), pady=5)
 
         # ---- Fixed-height Live Draft Footer + Model Switcher (zero layout shift!) ----
         footer = ctk.CTkFrame(
@@ -1061,6 +1073,9 @@ class LiveTranslatorWindow(ctk.CTk):
         fallback = self._recent_visible_caption_lines(limit=10)
         self.copilot_dispatcher.copy_pending_to_clipboard(fallback_lines=fallback)
 
+    def _copilot_new_chat(self) -> None:
+        self.copilot_dispatcher.reset_session_chat()
+
     def _on_model_changed(self, selected_label: str) -> None:
         if selected_label == COPILOT_MODE_LABEL:
             self._apply_copilot_mode_ui(True)
@@ -1201,10 +1216,11 @@ class LiveTranslatorWindow(ctk.CTk):
         self.app_state.records.clear()
         self.app_state.records_by_uid.clear()
         self.copilot_dispatcher.clear_pending()
+        self.copilot_dispatcher.reset_session_chat()
         if self.translator:
             self.translator.clear_context()
         self._rerender_all()
-        self.meta_label.configure(text="Đã xóa lịch sử hiển thị và đặt lại ngữ cảnh dịch.")
+        self.meta_label.configure(text="Đã xóa lịch sử hiển thị và đặt lại ngữ cảnh (lần gửi Copilot tới sẽ mở chat mới).")
 
     def _on_summarize_click(self) -> None:
         if not self.translator:
