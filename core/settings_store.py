@@ -89,6 +89,7 @@ class AppSettings:
     custom_reasoning_off: bool = True
     preferred_model: str = ""
     glossary_file: str = ""
+    update_source_url: str = ""
 
     def has_any_llm_key(self) -> bool:
         return bool(
@@ -136,6 +137,7 @@ def load_settings(config_path: Path | None = None) -> AppSettings:
         custom_reasoning_off=bool(data.get("custom_reasoning_off", True)),
         preferred_model=str(data.get("preferred_model") or "").strip(),
         glossary_file=str(data.get("glossary_file") or "").strip(),
+        update_source_url=str(data.get("update_source_url") or os.environ.get("LIVE_INTERPRETER_UPDATE_SOURCE") or "").strip(),
     )
 
 

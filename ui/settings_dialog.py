@@ -110,6 +110,18 @@ class ApiSettingsDialog(ctk.CTkToplevel):
             text_color=FG_MUTED,
         ).pack(anchor="w", padx=12, pady=(2, 10))
 
+        # ---- Section 4: Delta Update Source (Optional LAN SMB / HTTP override) ----
+        sec_upd = self._card(body, "4. Nguồn Delta Update (tùy chọn — mặc định dùng GitHub Releases)")
+        self.update_src_entry = ctk.CTkEntry(
+            sec_upd,
+            placeholder_text="URL (https://.../latest.json) hoặc thư mục LAN (\\\\server\\share\\releases)",
+            height=32,
+            font=("Segoe UI", 11),
+        )
+        if self.current_settings.update_source_url:
+            self.update_src_entry.insert(0, self.current_settings.update_source_url)
+        self.update_src_entry.pack(fill="x", padx=12, pady=(0, 10))
+
         # ---- Test status output ----
         self.status_box = ctk.CTkLabel(
             self,
@@ -200,6 +212,7 @@ class ApiSettingsDialog(ctk.CTkToplevel):
             custom_reasoning_off=bool(self.reasoning_off_var.get()),
             preferred_model=self.current_settings.preferred_model,
             glossary_file=self.current_settings.glossary_file,
+            update_source_url=self.update_src_entry.get().strip(),
         )
 
     def _toggle_show(self) -> None:

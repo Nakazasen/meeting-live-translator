@@ -61,16 +61,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Meeting Live Translator")
     parser.add_argument("--smoke-test", action="store_true", help="Run headless verification against active Teams meeting")
     parser.add_argument("--mic", action="store_true", help="Start directly in standalone Live Microphone (JP <-> VI) mode")
+    parser.add_argument("--wait-for-pid", type=int, default=0, help="Wait for old process PID to exit before opening UI")
     args = parser.parse_args()
+
+    if args.wait_for_pid > 0:
+        from core.updater import wait_for_parent_pid
+
+        wait_for_parent_pid(args.wait_for_pid)
 
     if args.smoke_test:
         return run_smoke_test()
 
     from ui.main_window import LiveTranslatorWindow
 
+    # Resolve install root cleanly for both source checkout and versioned apps/<ver>/ PyInstaller tree
+    install_root = PROJECT_DIR.parent.parent if PROJECT_DIR.parent.name == "apps" else PROJECT_DIR
     app = LiveTranslatorWindow(
-        transcripts_dir=PROJECT_DIR / "transcripts",
+        transcripts_dir=install_root / "transcripts",
         initial_mode="live_mic" if args.mic else "teams",
+        install_root=install_root,
     )
     app.mainloop()
     return 0

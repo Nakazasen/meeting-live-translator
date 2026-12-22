@@ -1,0 +1,11 @@
+{
+  "sources": [
+    {
+      "name": "github_releases",
+      "type": "http",
+      "manifest_url": "https://github.com/Nakazasen/meeting-live-translator/releases/latest/download/latest.json",
+      "base_url": "https://github.com/Nakazasen/meeting-live-translator/releases/latest/download",
+      "timeout_seconds": 6.0
+    }
+  ]
+}

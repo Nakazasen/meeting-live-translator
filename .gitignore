@@ -3,10 +3,22 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+.pytest_cache/
 .venv/
 venv/
+# Build & release artifacts (Code-Only on GitHub — upload binaries to GitHub Releases or LAN)
 dist/
 build/
+release_update/
+release_history/
+apps/
+.updates/
+current.json
+previous.json
+*.mpupdate
+*.mpdelta
+*.exe
+*.msi
 
 # Sensitive user data, transcripts & local configs
 transcripts/
@@ -16,6 +28,7 @@ transcripts/
 *secret*
 *credentials*
 glossary.json
+update_sources.local.json
 
 # IDE / OS
 .vscode/

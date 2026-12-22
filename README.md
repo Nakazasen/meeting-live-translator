@@ -17,6 +17,10 @@
   - Gom nhóm các câu liên tiếp của cùng 1 người nói, tách font riêng `Segoe UI` (tiếng Việt) và `Meiryo UI` (tiếng Nhật).
   - 2 bố cục chuyển nhanh (**Cột đọc bên phải** ↔ **Thanh phụ đề ngang** — `Ctrl + B`) + chế độ Zen (`Ctrl + H`).
   - Tự động lưu biên bản song ngữ ra `.md` và `.jsonl` theo thời gian thực + nút **✨ Tóm tắt AI** bất cứ lúc nào.
+- **Cập nhật vi phân CAS Delta Auto-Update (`.mpdelta` / `.mpupdate`):**
+  - Tải chỉ các tệp thay đổi (`.mpdelta`), dùng **NTFS hardlink** cho tệp không đổi (giảm tải quét AV), bắt buộc `unlink` trước khi giải nén, xác minh SHA-256 1 lần rồi lật nguyên tử `current.json` / `previous.json`.
+  - Tự động rơi về gói đầy đủ (`.mpupdate`) nếu thiếu base hoặc sai mã băm (**Fail-Closed**), khóa chống chạy trùng **Windows Named Mutex**, tự đồng bộ nguyên tử trình khởi chạy gốc, và dọn bản cũ bất đồng bộ sau khi khởi động lại.
+  - Hỗ trợ cả **GitHub Releases** (mặc định) lẫn **HTTP / thư mục LAN SMB** (cấu hình trong `⚙ API` hoặc `update_sources.local.json`).
 
 ## Cài đặt & Chạy
 
@@ -42,6 +46,23 @@ pythonw run_live_mic.pyw
 
 ### Tùy biến từ điển chuyên ngành (tùy chọn)
 Sao chép `glossary.example.json` thành `glossary.json` (đã có trong `.gitignore`) và thêm thuật ngữ / tên thành viên của nhóm bạn.
+
+### Đóng gói & Phát hành bản cập nhật Delta (`.mpdelta` / `.mpupdate`)
+1. Cập nhật số phiên bản và ghi chú trong `release.json`.
+2. *(Tùy chọn cho bản đóng gói `.exe`)* Build bằng PyInstaller (đã cấu hình `noarchive=True` cho CAS delta siêu nhỏ và `upx=False` an toàn EDR):
+   ```powershell
+   pyinstaller --clean -y LiveInterpreter_Launcher.spec
+   pyinstaller --clean -y LiveInterpreter.spec
+   ```
+3. Sinh gói đầy đủ `.mpupdate`, các gói vi phân `.mpdelta` (so với lịch sử `release_history/`), `latest.json` và `SHA256SUMS.txt`:
+   ```powershell
+   # Đóng gói bản build PyInstaller (kèm nhúng launcher tự đồng bộ)
+   python scripts/build_delta_release.py --source-dir dist/LiveInterpreter --launcher-exe dist/LiveInterpreter_Launcher.exe
+
+   # Hoặc đẩy thẳng nguyên tử lên thư mục LAN/SMB
+   python scripts/build_delta_release.py --source-dir dist/LiveInterpreter --launcher-exe dist/LiveInterpreter_Launcher.exe --publish-dir \\server\share\LiveInterpreter
+   ```
+4. Tải các tệp trong `release_update/` (`*.mpupdate`, `*.mpdelta`, `latest.json`, `SHA256SUMS.txt`) lên **GitHub Releases** (hoặc dùng `--publish-dir` cho LAN SMB). Người dùng chỉ cần bấm nút **`🔄`** trên ứng dụng để cập nhật.
 
 ## Phím tắt
 

@@ -16,9 +16,17 @@ from core.settings_store import AppSettings, load_settings, save_settings
 from core.teams_caption_reader import CaptionCommitEvent, TeamsCaptionReader
 from core.transcript_logger import TranscriptLogger
 from core.translator import LiveTranslatorEngine
+from core.updater import (
+    UpdateCheckResult,
+    check_for_updates,
+    read_local_release_version,
+    resolve_update_sources,
+    schedule_deferred_cleanup,
+)
 from core.wasapi_whisper_reader import WasapiWhisperReader
 from ui.app_state import AppState, UtteranceRecord, format_speaker_short
 from ui.settings_dialog import ApiSettingsDialog
+from ui.update_dialog import UpdateDialog
 
 
 ctk.set_appearance_mode("dark")
@@ -42,12 +50,14 @@ ACCENT_RED = "#F85149"
 class LiveTranslatorWindow(ctk.CTk):
     """Ergonomic always-on-top live subtitle companion with speaker grouping and dual layouts."""
 
-    def __init__(self, transcripts_dir: Path, initial_mode: str = "teams") -> None:
+    def __init__(self, transcripts_dir: Path, initial_mode: str = "teams", install_root: Optional[Path] = None) -> None:
         super().__init__()
         self.app_state = AppState()
         self.app_state.source_mode = initial_mode
         self.settings: AppSettings = load_settings()
         self.transcripts_dir = Path(transcripts_dir)
+        self.install_root = Path(install_root).resolve() if install_root else self.transcripts_dir.parent.resolve()
+        self._latest_update_check: Optional[UpdateCheckResult] = None
         self.logger: Optional[TranscriptLogger] = None
         self.translator: Optional[LiveTranslatorEngine] = None
         self.reader = None
@@ -137,31 +147,43 @@ class LiveTranslatorWindow(ctk.CTk):
         self.layout_btn = ctk.CTkButton(
             row0,
             text="Ngang",
-            width=56,
+            width=52,
             height=26,
             font=("Segoe UI", 10.5),
             fg_color="#21262D",
             hover_color="#30363D",
             command=self._toggle_layout_mode,
         )
-        self.layout_btn.grid(row=0, column=3, padx=(0, 4))
+        self.layout_btn.grid(row=0, column=3, padx=(0, 3))
+
+        self.update_btn = ctk.CTkButton(
+            row0,
+            text="🔄",
+            width=26,
+            height=26,
+            font=("Segoe UI", 11),
+            fg_color="#21262D",
+            hover_color="#30363D",
+            command=self._open_update_dialog,
+        )
+        self.update_btn.grid(row=0, column=4, padx=(0, 3))
 
         self.pin_btn = ctk.CTkButton(
             row0,
             text="📌",
-            width=28,
+            width=26,
             height=26,
             font=("Segoe UI", 11),
             fg_color="#0F766E",
             hover_color="#115E59",
             command=self._toggle_pin,
         )
-        self.pin_btn.grid(row=0, column=4, padx=(0, 2))
+        self.pin_btn.grid(row=0, column=5, padx=(0, 2))
 
         self.zen_btn = ctk.CTkButton(
             row0,
             text="▾",
-            width=24,
+            width=22,
             height=26,
             font=("Segoe UI", 12, "bold"),
             fg_color="transparent",
@@ -169,7 +191,7 @@ class LiveTranslatorWindow(ctk.CTk):
             text_color=FG_MUTED,
             command=self._toggle_compact_toolbar,
         )
-        self.zen_btn.grid(row=0, column=5)
+        self.zen_btn.grid(row=0, column=6)
 
         # Row 1 (Collapsible controls — spacious, guaranteed fit inside 560px+)
         self.row1 = ctk.CTkFrame(self.top_bar, fg_color="transparent")
@@ -492,6 +514,17 @@ class LiveTranslatorWindow(ctk.CTk):
                 self._push_ui(("status", "error", f"Lỗi khởi tạo bộ dịch: {exc}"))
 
         threading.Thread(target=_boot, name="BootInit", daemon=True).start()
+        schedule_deferred_cleanup(self.install_root, delay_seconds=5.0)
+        self.after(4500, self._background_check_updates)
+
+    def _background_check_updates(self) -> None:
+        def _work() -> None:
+            cur = read_local_release_version(self.install_root)
+            sources = resolve_update_sources(self.install_root, custom_source=self.settings.update_source_url)
+            res = check_for_updates(cur, sources)
+            self._push_ui(("update_check_done", res))
+
+        threading.Thread(target=_work, name="BgUpdateCheck", daemon=True).start()
 
     def _start_reader(self, mode: str) -> None:
         if self.reader is not None:
@@ -697,6 +730,12 @@ class LiveTranslatorWindow(ctk.CTk):
             if labels:
                 self.model_menu.configure(values=labels)
                 self.model_menu.set(selected)
+        elif kind == "update_check_done":
+            _, res = ev
+            self._latest_update_check = res
+            if res.available:
+                self.update_btn.configure(text="⬇", fg_color=ACCENT_AMBER, hover_color="#B08800")
+                self.meta_label.configure(text=f"Có bản mới v{res.latest_version} — bấm nút ⬇ để cập nhật Delta")
         elif kind == "summary_ready":
             _, summary_text = ev
             self.summary_btn.configure(state="normal", text="✨ Tóm tắt")
@@ -781,6 +820,26 @@ class LiveTranslatorWindow(ctk.CTk):
 
     def _open_api_settings(self) -> None:
         ApiSettingsDialog(self, self.settings, on_saved=self._on_settings_saved)
+
+    def _open_update_dialog(self) -> None:
+        UpdateDialog(
+            self,
+            install_root=self.install_root,
+            custom_source=self.settings.update_source_url,
+            initial_check=self._latest_update_check if (self._latest_update_check and self._latest_update_check.available) else None,
+            on_before_relaunch=self._cleanup_resources_only,
+        )
+
+    def _cleanup_resources_only(self) -> None:
+        self._closing = True
+        if self.reader:
+            try:
+                self.reader.stop()
+            except Exception:
+                pass
+        if self.translator:
+            self.translator.close()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _on_settings_saved(self, new_settings: AppSettings) -> None:
         self.settings = new_settings
