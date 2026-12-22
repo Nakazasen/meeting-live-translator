@@ -69,7 +69,13 @@ class ApiSettingsDialog(ctk.CTkToplevel):
 
         # ---- Section 2: NVIDIA NIM ----
         sec_nim = self._card(body, "2. NVIDIA NIM API Key (Ultra-550B, Super-120B, Qwen4-35B, Omni-30B, Laguna)")
-        self.nim_entry = self._secret_entry(sec_nim, "nvapi-...", self.current_settings.nvidia_api_key)
+        nim_placeholder = (
+            "Đã có sẵn NVIDIA Demo Key (nhập key riêng nếu muốn thay thế)"
+            if self.current_settings.nvidia_key_is_demo
+            else "nvapi-..."
+        )
+        nim_initial = "" if self.current_settings.nvidia_key_is_demo else self.current_settings.nvidia_api_key
+        self.nim_entry = self._secret_entry(sec_nim, nim_placeholder, nim_initial)
 
         # ---- Section 3: Custom OpenAI-Compatible ----
         sec_custom = self._card(body, "3. Custom OpenAI-Compatible (DeepSeek, Command Code, OpenRouter, OpenAI, Ollama)")
@@ -201,9 +207,11 @@ class ApiSettingsDialog(ctk.CTkToplevel):
         return entry
 
     def _collect_settings(self) -> AppSettings:
+        entered_nim = self.nim_entry.get().strip()
+        use_demo_nim = (not entered_nim) and self.current_settings.nvidia_key_is_demo and bool(self.current_settings.nvidia_api_key)
         return AppSettings(
             groq_api_key=self.groq_entry.get().strip(),
-            nvidia_api_key=self.nim_entry.get().strip(),
+            nvidia_api_key=self.current_settings.nvidia_api_key if use_demo_nim else entered_nim,
             nvidia_base_url=self.current_settings.nvidia_base_url,
             custom_label=self.custom_label_entry.get().strip() or "Custom LLM",
             custom_base_url=self.custom_url_entry.get().strip(),
@@ -213,6 +221,7 @@ class ApiSettingsDialog(ctk.CTkToplevel):
             preferred_model=self.current_settings.preferred_model,
             glossary_file=self.current_settings.glossary_file,
             update_source_url=self.update_src_entry.get().strip(),
+            nvidia_key_is_demo=use_demo_nim,
         )
 
     def _toggle_show(self) -> None:

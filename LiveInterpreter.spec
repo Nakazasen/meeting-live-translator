@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for main app (unpacked noarchive=True for minimal CAS delta patches, upx=False for EDR hygiene)."""
 
+from PyInstaller.utils.hooks import collect_data_files
+
 a = Analysis(
     ['main.py'],
     pathex=[],
@@ -9,12 +11,13 @@ a = Analysis(
         ('release.json', '.'),
         ('update_sources.default.json', '.'),
         ('glossary.example.json', '.'),
+        *collect_data_files('customtkinter'),
     ],
-    hiddenimports=['uiautomation', 'customtkinter'],
+    hiddenimports=['uiautomation', 'comtypes', 'comtypes.stream', 'customtkinter', 'httpx', 'numpy'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['pytest', 'matplotlib', 'scipy', 'pandas', 'torch', 'IPython', 'notebook', 'playwright'],
     noarchive=True,  # CRITICAL: keep .pyc unpacked as individual CAS blobs for tiny .mpdelta patches
 )
 pyz = PYZ(a.pure)

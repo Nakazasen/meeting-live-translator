@@ -494,14 +494,18 @@ def read_local_release_version(project_or_install_root: Path) -> str:
                 return v
         except Exception:
             pass
-    rel_json = root / "release.json"
-    if rel_json.is_file():
-        try:
-            v = str(json.loads(rel_json.read_text(encoding="utf-8")).get("version") or "").strip()
-            if v:
-                return v
-        except Exception:
-            pass
+    rel_candidates = [root / "release.json"]
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        rel_candidates.extend([exe_dir / "release.json", exe_dir / "_internal" / "release.json"])
+    for rel_json in rel_candidates:
+        if rel_json.is_file():
+            try:
+                v = str(json.loads(rel_json.read_text(encoding="utf-8")).get("version") or "").strip()
+                if v:
+                    return v
+            except Exception:
+                pass
     return "1.0.0"
 
 
@@ -537,29 +541,40 @@ def resolve_update_sources(project_root: Path, custom_source: str = "") -> List[
     if env_src:
         _add_location("env_source", env_src)
 
-    # 2. Local override file (gitignored) and default sources file
+    # 2. Local override file (gitignored) and default sources file (also check frozen exe/_internal dirs)
+    search_roots = [Path(project_root)]
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        for extra_dir in (exe_dir, exe_dir / "_internal"):
+            if extra_dir not in search_roots:
+                search_roots.append(extra_dir)
+
+    seen_cfg_files = set()
     for fname in ("update_sources.local.json", "update_sources.default.json"):
-        cfg_file = Path(project_root) / fname
-        if not cfg_file.is_file():
-            continue
-        try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            for item in data.get("sources") or []:
-                kind = str(item.get("type") or "http").lower()
-                if kind in ("smb", "lan", "path", "dir"):
-                    manifest_loc = str(item.get("manifest_path") or item.get("path") or "").strip()
-                    base_loc = str(item.get("base_path") or (str(Path(manifest_loc).parent) if manifest_loc else "")).strip()
-                    timeout = max(DEFAULT_SMB_TIMEOUT_SECONDS, float(item.get("timeout_seconds") or DEFAULT_SMB_TIMEOUT_SECONDS))
-                    if manifest_loc:
-                        sources.append(UpdateSource(str(item.get("name") or fname), "path", manifest_loc, base_loc, timeout))
-                else:
-                    manifest_loc = str(item.get("manifest_url") or "").strip()
-                    base_loc = str(item.get("base_url") or (manifest_loc.rsplit("/", 1)[0] if "/" in manifest_loc else "")).strip()
-                    timeout = max(2.5, float(item.get("timeout_seconds") or DEFAULT_HTTP_TIMEOUT_SECONDS))
-                    if manifest_loc:
-                        sources.append(UpdateSource(str(item.get("name") or fname), "http", manifest_loc, base_loc, timeout))
-        except Exception as exc:
-            logger.debug("Skipping invalid update source file %s: %s", cfg_file, exc)
+        for base_dir in search_roots:
+            cfg_file = base_dir / fname
+            key_str = str(cfg_file.resolve()) if cfg_file.exists() else str(cfg_file)
+            if key_str in seen_cfg_files or not cfg_file.is_file():
+                continue
+            seen_cfg_files.add(key_str)
+            try:
+                data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                for item in data.get("sources") or []:
+                    kind = str(item.get("type") or "http").lower()
+                    if kind in ("smb", "lan", "path", "dir"):
+                        manifest_loc = str(item.get("manifest_path") or item.get("path") or "").strip()
+                        base_loc = str(item.get("base_path") or (str(Path(manifest_loc).parent) if manifest_loc else "")).strip()
+                        timeout = max(DEFAULT_SMB_TIMEOUT_SECONDS, float(item.get("timeout_seconds") or DEFAULT_SMB_TIMEOUT_SECONDS))
+                        if manifest_loc:
+                            sources.append(UpdateSource(str(item.get("name") or fname), "path", manifest_loc, base_loc, timeout))
+                    else:
+                        manifest_loc = str(item.get("manifest_url") or "").strip()
+                        base_loc = str(item.get("base_url") or (manifest_loc.rsplit("/", 1)[0] if "/" in manifest_loc else "")).strip()
+                        timeout = max(2.5, float(item.get("timeout_seconds") or DEFAULT_HTTP_TIMEOUT_SECONDS))
+                        if manifest_loc:
+                            sources.append(UpdateSource(str(item.get("name") or fname), "http", manifest_loc, base_loc, timeout))
+            except Exception as exc:
+                logger.debug("Skipping invalid update source file %s: %s", cfg_file, exc)
 
     return sources
 

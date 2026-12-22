@@ -47,15 +47,23 @@ _SOURCE_EXCLUDE_DIRS = {
     ".venv",
     "venv",
 }
-_SOURCE_EXCLUDE_FILES = {".env", "glossary.json", "update_sources.local.json"}
+_SOURCE_EXCLUDE_FILES = {".env", "glossary.json", "update_sources.local.json", "demo_defaults.json"}
 
 
-def collect_source_tree(source_dir: Path, staging_copy: Path, *, launcher_exe: Optional[Path] = None) -> Path:
-    """Copy a build/source tree cleanly into staging_copy and optionally embed root launcher before hashing."""
+def collect_source_tree(
+    source_dir: Path,
+    staging_copy: Path,
+    *,
+    launcher_exe: Optional[Path] = None,
+    demo_nvidia_api_key: str = "",
+) -> Path:
+    """Copy a build/source tree cleanly into staging_copy, embed launcher, and optionally inject NVIDIA-only demo key."""
     if staging_copy.exists():
         shutil.rmtree(staging_copy)
     staging_copy.mkdir(parents=True, exist_ok=True)
     src_root = source_dir.resolve()
+    # PyInstaller noarchive=True builds store compiled bytecode as individual .pyc CAS blobs under _internal/
+    is_frozen_build = (src_root / f"{APP_NAME}.exe").is_file()
 
     for p in sorted(src_root.rglob("*")):
         if not p.is_file():
@@ -63,11 +71,22 @@ def collect_source_tree(source_dir: Path, staging_copy: Path, *, launcher_exe: O
         rel = p.relative_to(src_root)
         if any(part in _SOURCE_EXCLUDE_DIRS for part in rel.parts):
             continue
-        if rel.name in _SOURCE_EXCLUDE_FILES or rel.suffix in (".pyc", ".pyo", ".log"):
+        if rel.name in _SOURCE_EXCLUDE_FILES or rel.suffix == ".log":
+            continue
+        if not is_frozen_build and rel.suffix in (".pyc", ".pyo"):
             continue
         dst = staging_copy / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dst)
+
+    # Optional local demo packaging: write ONLY nvidia_api_key (never Groq or paid Custom/Command Code keys)
+    clean_nv = (demo_nvidia_api_key or "").strip()
+    if clean_nv:
+        demo_payload = {
+            "nvidia_api_key": clean_nv,
+            "note": "Demo-only NVIDIA NIM key bundled for internal evaluation. Replace with your own key in Settings.",
+        }
+        atomic_write_json(staging_copy / "demo_defaults.json", demo_payload)
 
     # Rule #11: Embed updated root launcher inside apps/<ver>/launcher/<Launcher>.exe BEFORE computing manifest.json
     if launcher_exe is not None and launcher_exe.is_file():
@@ -167,6 +186,7 @@ def build_release(
     history_dir: Path,
     launcher_exe: Optional[Path] = None,
     publish_dir: Optional[Path] = None,
+    demo_nvidia_api_key: str = "",
 ) -> Dict[str, Any]:
     out_dir = out_dir.resolve()
     history_dir = history_dir.resolve()
@@ -175,7 +195,12 @@ def build_release(
 
     staging_copy = out_dir / f".build_stage_{version}"
     try:
-        collect_source_tree(source_dir, staging_copy, launcher_exe=launcher_exe)
+        collect_source_tree(
+            source_dir,
+            staging_copy,
+            launcher_exe=launcher_exe,
+            demo_nvidia_api_key=demo_nvidia_api_key,
+        )
         manifest = build_directory_manifest(staging_copy)
         full_path, full_sha, full_size = build_full_package(version, staging_copy, manifest, out_dir, notes=notes)
 
@@ -248,6 +273,11 @@ def main() -> int:
     parser.add_argument("--history-dir", type=Path, default=REPO_ROOT / "release_history", help="Directory storing prior <ver>.manifest.json snapshots")
     parser.add_argument("--launcher-exe", type=Path, default=None, help="Optional root launcher .exe to bundle inside apps/<ver>/launcher/")
     parser.add_argument("--publish-dir", type=Path, default=None, help="Optional LAN/SMB/local folder for atomic release publish")
+    parser.add_argument(
+        "--demo-nvidia-key-from-local-config",
+        action="store_true",
+        help="Bundle ONLY nvidia_api_key from local user DPAPI config into package demo_defaults.json (never includes Groq/Custom paid keys)",
+    )
     args = parser.parse_args()
 
     rel_meta = {}
@@ -260,6 +290,14 @@ def main() -> int:
         raise SystemExit("Version is required (pass --version or set version in release.json)")
     notes = args.notes.strip() or str(rel_meta.get("notes") or "").strip()
 
+    demo_nv_key = ""
+    if args.demo_nvidia_key_from_local_config:
+        from core.settings_store import load_settings
+
+        demo_nv_key = load_settings().nvidia_api_key.strip()
+        if not demo_nv_key:
+            raise SystemExit("No local nvidia_api_key found in user config/env for --demo-nvidia-key-from-local-config.")
+
     catalog = build_release(
         source_dir=args.source_dir,
         version=version,
@@ -268,6 +306,7 @@ def main() -> int:
         history_dir=args.history_dir,
         launcher_exe=args.launcher_exe,
         publish_dir=args.publish_dir,
+        demo_nvidia_api_key=demo_nv_key,
     )
     print(json.dumps(catalog, ensure_ascii=False, indent=2))
     return 0

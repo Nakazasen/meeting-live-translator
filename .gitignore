@@ -17,6 +17,7 @@ current.json
 previous.json
 *.mpupdate
 *.mpdelta
+*.zip
 *.exe
 *.msi
 
@@ -27,6 +28,7 @@ transcripts/
 .env.*
 *secret*
 *credentials*
+demo_defaults.json
 glossary.json
 update_sources.local.json
 

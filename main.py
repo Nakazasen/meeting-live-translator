@@ -7,7 +7,8 @@ from pathlib import Path
 import sys
 import time
 
-PROJECT_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+PROJECT_DIR = APP_DIR
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
@@ -75,7 +76,7 @@ def main() -> int:
     from ui.main_window import LiveTranslatorWindow
 
     # Resolve install root cleanly for both source checkout and versioned apps/<ver>/ PyInstaller tree
-    install_root = PROJECT_DIR.parent.parent if PROJECT_DIR.parent.name == "apps" else PROJECT_DIR
+    install_root = APP_DIR.parent.parent if APP_DIR.parent.name == "apps" else APP_DIR
     app = LiveTranslatorWindow(
         transcripts_dir=install_root / "transcripts",
         initial_mode="live_mic" if args.mic else "teams",
