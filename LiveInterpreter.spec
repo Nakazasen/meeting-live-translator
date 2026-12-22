@@ -1,17 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for main app (unpacked noarchive=True for minimal CAS delta patches, upx=False for EDR hygiene)."""
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
+    binaries=[
+        *collect_dynamic_libs('uiautomation'),
+    ],
     datas=[
         ('release.json', '.'),
         ('update_sources.default.json', '.'),
         ('glossary.example.json', '.'),
         *collect_data_files('customtkinter'),
+        *collect_data_files('uiautomation'),
     ],
     hiddenimports=['uiautomation', 'comtypes', 'comtypes.stream', 'customtkinter', 'httpx', 'numpy'],
     hookspath=[],
