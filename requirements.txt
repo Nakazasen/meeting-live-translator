@@ -1,0 +1,6 @@
+customtkinter>=5.2.0
+httpx>=0.27.0
+numpy>=1.26.0
+uiautomation>=2.0.18
+# Optional: only needed if you want offline local Whisper STT ("Offline" tab)
+# faster-whisper>=1.0.3

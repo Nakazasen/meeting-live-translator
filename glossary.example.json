@@ -1,0 +1,13 @@
+{
+  "members": [
+    "Tanaka (田中)",
+    "Sato (佐藤)"
+  ],
+  "terms": {
+    "生産計画": "kế hoạch sản xuất",
+    "指図": "chỉ thị sản xuất",
+    "代替品": "linh kiện thay thế",
+    "払出し": "xuất cấp linh kiện",
+    "設計変更": "thay đổi thiết kế (ECO/ECN)"
+  }
+}
