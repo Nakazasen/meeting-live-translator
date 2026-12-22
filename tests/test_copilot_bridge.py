@@ -12,6 +12,7 @@ if str(REPO_ROOT) not in sys.path:
 from core.copilot_bridge import (  # noqa: E402
     CopilotBatchDispatcher,
     PendingCaptionLine,
+    discover_installed_copilot_aumids,
     format_copilot_batch,
     get_clipboard_text,
     set_clipboard_text,
@@ -48,3 +49,32 @@ def test_dispatcher_dedups_and_copies_to_clipboard() -> None:
     finally:
         if prev is not None:
             set_clipboard_text(prev)
+
+
+def test_empty_flush_and_copy_always_emit_status(monkeypatch) -> None:
+    statuses = []
+    disp = CopilotBatchDispatcher(on_status=statuses.append, interval_seconds=15)
+    ok_flush, msg_flush = disp.flush_now(ignore_idle_guard=True)
+    assert not ok_flush
+    assert statuses and statuses[-1] == msg_flush
+
+    ok_copy, msg_copy = disp.copy_pending_to_clipboard()
+    assert not ok_copy
+    assert statuses[-1] == msg_copy
+
+    # Fail-closed: if paste_and_send_to_copilot fails, queued lines are preserved
+    import core.copilot_bridge as cb
+
+    monkeypatch.setattr(cb, "paste_and_send_to_copilot", lambda *a, **kw: (False, "Simulated failure"))
+    disp.enqueue("17:10:00", "Micro trực tiếp", "Xin chào")
+    ok2, _ = disp.flush_now(ignore_idle_guard=True)
+    assert not ok2
+    assert disp.pending_count() == 1
+    assert any("Simulated failure" in s for s in statuses)
+
+
+def test_discover_installed_copilot_aumids_returns_list() -> None:
+    res = discover_installed_copilot_aumids()
+    assert isinstance(res, list)
+    for item in res:
+        assert "!" in item

@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import os
 import sys
 import threading
 import time
@@ -194,6 +195,200 @@ def _send_enter() -> None:
     user32.keybd_event(_VK_RETURN, 0, _KEYEVENTF_KEYUP, 0)
 
 
+def _is_window_usable(hwnd: int) -> bool:
+    """Return True if HWND is a real visible (or minimized-restorable), non-cloaked top-level window."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32")
+        if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+            return False
+        dwmapi = ctypes.WinDLL("dwmapi")
+        cloaked = ctypes.c_int(0)
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        if hr == 0 and cloaked.value != 0:
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def _bring_window_to_front(hwnd: int, win_ctrl=None) -> None:
+    """Restore minimized window and reliably bring HWND to the foreground."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.WinDLL("user32")
+        if hwnd and user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            time.sleep(0.12)
+        if win_ctrl is not None:
+            try:
+                win_ctrl.SetActive()
+            except Exception:
+                pass
+        if hwnd:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _click_control_center(ctrl) -> bool:
+    """Click the center of a UIA control via Win32 mouse_event as fallback when SetFocus alone misses WebView2."""
+    if sys.platform != "win32":
+        return False
+    try:
+        rect = ctrl.BoundingRectangle
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 4 or h <= 4:
+            return False
+        cx = int((rect.left + rect.right) / 2)
+        cy = int((rect.top + rect.bottom) / 2)
+        user32 = ctypes.WinDLL("user32")
+        user32.SetCursorPos(cx, cy)
+        time.sleep(0.03)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        time.sleep(0.02)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        return True
+    except Exception:
+        return False
+
+
+def _read_editor_text(editor_ctrl) -> str:
+    """Read current text in Copilot Lexical editor to verify Ctrl+V actually landed."""
+    for getter in (
+        lambda: editor_ctrl.GetValuePattern().Value,
+        lambda: editor_ctrl.GetTextPattern().DocumentRange.GetText(120),
+    ):
+        try:
+            val = getter()
+            if val:
+                cleaned = str(val).replace("\u200f", "").replace("\u200b", "").strip()
+                if cleaned:
+                    return cleaned
+        except Exception:
+            continue
+    return ""
+
+
+def _find_enabled_send_button(editor_ctrl):
+    """Return an enabled Send/Submit ButtonControl near the Copilot composer, or None."""
+    for aid, name, enabled, btn in _scan_nearby_buttons(editor_ctrl):
+        low = f"{aid} {name}".lower()
+        if enabled and any(k == name.strip().lower() or k in low for k in _SEND_BUTTON_KEYWORDS):
+            if "feedback" in low or "loop" in low:
+                continue
+            return btn
+    return None
+
+
+def discover_installed_copilot_aumids() -> List[str]:
+    """Discover installed Microsoft 365 Copilot / Windows Copilot AppUserModelIDs from HKCU registry (zero PowerShell)."""
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    aumids: List[str] = []
+    seen = set()
+    reg_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+            idx = 0
+            while True:
+                try:
+                    pkg = winreg.EnumKey(key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                low = pkg.lower()
+                if low.startswith("microsoft.microsoftofficehub_"):
+                    cand = "Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe!Microsoft.MicrosoftOfficeHub"
+                    if cand not in seen:
+                        seen.add(cand)
+                        aumids.insert(0, cand)  # Prefer M365 Copilot on work PCs
+                elif low.startswith("microsoft.copilot_"):
+                    cand = "Microsoft.Copilot_8wekyb3d8bbwe!App"
+                    if cand not in seen:
+                        seen.add(cand)
+                        aumids.append(cand)
+    except OSError:
+        pass
+    return aumids
+
+
+def _wait_for_copilot_window_ready(auto, wait_timeout: float) -> Tuple[bool, str]:
+    """Poll using an already-initialized UIA context until a visible Copilot window + chat editor appear."""
+    deadline = time.monotonic() + max(2.0, wait_timeout)
+    while time.monotonic() < deadline:
+        time.sleep(0.45)
+        try:
+            root = auto.GetRootControl()
+            for win in root.GetChildren():
+                title = (win.Name or "").strip()
+                if "copilot" not in title.lower():
+                    continue
+                hwnd = int(win.NativeWindowHandle or 0)
+                if not _is_window_usable(hwnd):
+                    continue
+                ed = _find_copilot_editor_in_window(win, title)
+                if ed is not None:
+                    return True, f"Đã mở sẵn {title}"
+        except Exception:
+            continue
+    return False, "Đã mở Copilot nhưng quá thời gian chờ khung chat tải xong (hãy thử bấm Gửi ngay lại)."
+
+
+def launch_copilot_app(
+    *,
+    wait_timeout: float = 10.0,
+    on_progress: Optional[Callable[[str], None]] = None,
+    _auto=None,
+) -> Tuple[bool, str]:
+    """Launch installed Microsoft Copilot desktop app via pure Win32 ShellExecute and wait until chat input is ready."""
+    if sys.platform != "win32":
+        return False, "Chỉ hỗ trợ tự mở Copilot trên Windows."
+
+    launch_targets: List[str] = [f"shell:AppsFolder\\{a}" for a in discover_installed_copilot_aumids()]
+    # Fallback URI protocols if present in HKCR
+    import winreg
+
+    for proto in ("m365copilot", "ms-copilot"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, proto):
+                launch_targets.append(f"{proto}:")
+        except OSError:
+            continue
+
+    if not launch_targets:
+        return False, "Không tìm thấy ứng dụng Microsoft Copilot được cài trên máy."
+
+    launched_any = False
+    last_err = ""
+    for target in launch_targets:
+        try:
+            if on_progress:
+                on_progress("🚀 Đang tự mở ứng dụng Microsoft Copilot...")
+            os.startfile(target)  # Pure Win32 ShellExecuteW (no PowerShell/VBS)
+            launched_any = True
+            break
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not launched_any:
+        return False, f"Không khởi chạy được Copilot: {last_err or 'unknown'}"
+
+    if _auto is not None:
+        return _wait_for_copilot_window_ready(_auto, wait_timeout)
+
+    import uiautomation as auto
+
+    with auto.UIAutomationInitializerInThread():
+        return _wait_for_copilot_window_ready(auto, wait_timeout)
+
+
 def _is_candidate_copilot_window(title: str) -> bool:
     low = (title or "").lower()
     if not low:
@@ -206,22 +401,48 @@ def _is_candidate_copilot_window(title: str) -> bool:
     return False
 
 
+_TREE_SCOPE_DESCENDANTS = 4
+_COPILOT_EDITOR_NAME_HINTS = ("message copilot", "ask copilot", "ask anything", "nhắn tin cho copilot")
+
+
 def _find_copilot_editor_in_window(win, title: str = ""):
-    """Locate the M365 Copilot chat editor inside a top-level window quickly."""
+    """Locate the M365 Copilot chat editor quickly via native C++ IUIAutomation::FindFirst/FindAll (never hangs on long chats)."""
     try:
-        ed = win.EditControl(AutomationId=COPILOT_EDITOR_AUTOMATION_ID)
-        if ed.Exists(0.35, 0):
-            return ed
+        import uiautomation as auto
+        from uiautomation.uiautomation import _AutomationClient
+
+        uia = _AutomationClient.instance().IUIAutomation
+
+        # 1. Exact AutomationId (fast C++ FindFirst — works in new chats & Teams Copilot panel)
+        cond_aid = uia.CreatePropertyCondition(auto.PropertyId.AutomationIdProperty, COPILOT_EDITOR_AUTOMATION_ID)
+        el = win.Element.FindFirst(_TREE_SCOPE_DESCENDANTS, cond_aid)
+        if el:
+            return auto.Control.CreateControlFromElement(el)
+
+        # 2. For Copilot windows where existing long chats drop AutomationId, match exact composer Name in C++
+        if "copilot" in (title or "").lower():
+            cond_edit = uia.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, auto.ControlType.EditControl)
+            for exact_name in ("Message Copilot", "Ask Copilot", "Ask anything"):
+                cond_nm = uia.CreatePropertyCondition(auto.PropertyId.NameProperty, exact_name)
+                cond_and = uia.CreateAndCondition(cond_edit, cond_nm)
+                el2 = win.Element.FindFirst(_TREE_SCOPE_DESCENDANTS, cond_and)
+                if el2:
+                    return auto.Control.CreateControlFromElement(el2)
+
+            # 3. Reverse scan of EditControls (composer is at the bottom of DOM; matches fai-EditorInput__input)
+            arr = win.Element.FindAll(_TREE_SCOPE_DESCENDANTS, cond_edit)
+            if arr and arr.Length > 0:
+                for i in range(arr.Length - 1, -1, -1):
+                    try:
+                        c = auto.Control.CreateControlFromElement(arr.GetElement(i))
+                        cls_low = (c.ClassName or "").lower()
+                        nm_low = (c.Name or "").lower()
+                        if "fai-editorinput" in cls_low or any(h in nm_low for h in _COPILOT_EDITOR_NAME_HINTS):
+                            return c
+                    except Exception:
+                        continue
     except Exception:
         pass
-    if "copilot" in (title or "").lower():
-        for sub in ("Message Copilot", "Ask Copilot", "Ask anything"):
-            try:
-                ed = win.EditControl(SubName=sub)
-                if ed.Exists(0.25, 0):
-                    return ed
-            except Exception:
-                continue
     return None
 
 
@@ -269,12 +490,14 @@ def discover_copilot_targets() -> List[CopilotTarget]:
                 title = (win.Name or "").strip()
                 if not _is_candidate_copilot_window(title):
                     continue
+                hwnd = int(win.NativeWindowHandle or 0)
+                if not _is_window_usable(hwnd):
+                    continue
                 low = title.lower()
                 ed = _find_copilot_editor_in_window(win, title)
                 if ed is None:
                     continue
                 ed_name = (ed.Name or "").strip()
-                hwnd = int(win.NativeWindowHandle or 0)
                 if title == "Copilot":
                     label = "Copilot App"
                 elif "microsoft teams" in low:
@@ -298,14 +521,58 @@ def is_copilot_busy_in_editor(editor_ctrl) -> bool:
     return False
 
 
+def _locate_copilot_window_and_editor(auto, target_label: str):
+    """Find a visible usable Copilot top-level window and its chat editor."""
+    root = auto.GetRootControl()
+    chosen_win = None
+    chosen_ed = None
+    chosen_label = ""
+    chosen_hwnd = 0
+
+    for win in root.GetChildren():
+        try:
+            title = (win.Name or "").strip()
+            if not _is_candidate_copilot_window(title):
+                continue
+            hwnd = int(win.NativeWindowHandle or 0)
+            if not _is_window_usable(hwnd):
+                continue
+            low = title.lower()
+            if title == "Copilot":
+                lbl = "Copilot App"
+            elif "microsoft teams" in low:
+                lbl = f"Teams: {title.split('|')[0].strip()[:26]}"
+            else:
+                lbl = f"Web: {title[:26]}"
+
+            if target_label and target_label != "Tự động" and lbl != target_label:
+                continue
+            ed = _find_copilot_editor_in_window(win, title)
+            if ed is not None:
+                chosen_win = win
+                chosen_ed = ed
+                chosen_label = lbl
+                chosen_hwnd = hwnd
+                if not target_label or target_label == "Tự động":
+                    if lbl == "Copilot App":
+                        break
+                else:
+                    break
+        except Exception:
+            continue
+    return chosen_win, chosen_ed, chosen_label, chosen_hwnd
+
+
 def paste_and_send_to_copilot(
     payload_text: str,
     *,
     target_label: str = "",
     auto_submit: bool = True,
     restore_focus: bool = True,
+    auto_launch: bool = True,
+    on_progress: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, str]:
-    """Paste `payload_text` into Microsoft Copilot chat input and optionally invoke Send."""
+    """Paste `payload_text` into Microsoft Copilot chat input, verify paste landed, and optionally invoke Send."""
     if sys.platform != "win32":
         return False, "Auto-Copilot chỉ hỗ trợ trên Windows."
     if not (payload_text or "").strip():
@@ -314,40 +581,17 @@ def paste_and_send_to_copilot(
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():
-        root = auto.GetRootControl()
-        chosen_win = None
-        chosen_ed = None
-        chosen_label = ""
+        chosen_win, chosen_ed, chosen_label, chosen_hwnd = _locate_copilot_window_and_editor(auto, target_label)
 
-        # Resolve target window
-        for win in root.GetChildren():
-            try:
-                title = (win.Name or "").strip()
-                if not _is_candidate_copilot_window(title):
-                    continue
-                low = title.lower()
-                if title == "Copilot":
-                    lbl = "Copilot App"
-                elif "microsoft teams" in low:
-                    lbl = f"Teams: {title.split('|')[0].strip()[:26]}"
-                else:
-                    lbl = f"Web: {title[:26]}"
-
-                if target_label and target_label != "Tự động" and lbl != target_label:
-                    continue
-                ed = _find_copilot_editor_in_window(win, title)
-                if ed is not None:
-                    chosen_win = win
-                    chosen_ed = ed
-                    chosen_label = lbl
-                    # If auto mode and Copilot App is found, prefer it immediately
-                    if not target_label or target_label == "Tự động":
-                        if lbl == "Copilot App":
-                            break
-                    else:
-                        break
-            except Exception:
-                continue
+        # Auto-launch Microsoft Copilot App when closed or hidden in tray (only for Auto or Copilot App target)
+        if chosen_ed is None and auto_launch and (not target_label or target_label in ("Tự động", "Copilot App")):
+            launched, launch_msg = launch_copilot_app(wait_timeout=10.0, on_progress=on_progress, _auto=auto)
+            if not launched:
+                return False, launch_msg
+            # Re-resolve newly launched Copilot window
+            chosen_win, chosen_ed, chosen_label, chosen_hwnd = _locate_copilot_window_and_editor(auto, "Copilot App")
+            if chosen_ed is None:
+                chosen_win, chosen_ed, chosen_label, chosen_hwnd = _locate_copilot_window_and_editor(auto, "")
 
         if chosen_ed is None or chosen_win is None:
             return False, "Chưa thấy khung chat Copilot (hãy mở app Copilot hoặc bật panel Copilot trong Teams)."
@@ -362,42 +606,55 @@ def paste_and_send_to_copilot(
             return False, "Không thể ghi nội dung vào Clipboard Windows."
 
         try:
-            # Ensure target window is restored if minimized, then focus chat editor
-            try:
-                chosen_win.SetActive()
-            except Exception:
-                pass
-            time.sleep(0.06)
-            chosen_ed.SetFocus()
-            time.sleep(0.08)
-            _send_ctrl_v()
-            time.sleep(0.18)
+            before_text = _read_editor_text(chosen_ed)
+            pasted_ok = False
+            for attempt in range(2):
+                _bring_window_to_front(chosen_hwnd, chosen_win)
+                time.sleep(0.14 if attempt == 0 else 0.22)
+                if attempt == 0:
+                    try:
+                        chosen_ed.SetFocus()
+                    except Exception:
+                        _click_control_center(chosen_ed)
+                else:
+                    # Fallback on attempt 2: click directly inside editor + re-set clipboard
+                    set_clipboard_text(payload_text)
+                    _click_control_center(chosen_ed)
+                time.sleep(0.12)
+                _send_ctrl_v()
+                time.sleep(0.30)
+
+                after_text = _read_editor_text(chosen_ed)
+                if (after_text and after_text != before_text) or (not before_text and _find_enabled_send_button(chosen_ed) is not None):
+                    pasted_ok = True
+                    break
+
+            if not pasted_ok:
+                return False, f"Không dán được nội dung vào {chosen_label} (cửa sổ chưa nhận focus)."
 
             sent_method = "pasted"
             if auto_submit:
-                # Prefer UIA InvokePattern on the Send button once React enables it
+                send_btn = _find_enabled_send_button(chosen_ed)
                 invoked = False
-                for aid, name, enabled, btn in _scan_nearby_buttons(chosen_ed):
-                    low = f"{aid} {name}".lower()
-                    if enabled and any(k == name.strip().lower() or k in low for k in _SEND_BUTTON_KEYWORDS):
-                        if "feedback" in low or "loop" in low:
-                            continue
-                        inv = btn.GetInvokePattern()
+                if send_btn is not None:
+                    try:
+                        inv = send_btn.GetInvokePattern()
                         if inv is not None:
                             inv.Invoke()
                             invoked = True
                             sent_method = "sent (button)"
-                            break
+                    except Exception:
+                        invoked = False
                 if not invoked:
                     _send_enter()
                     sent_method = "sent (Enter)"
-                time.sleep(0.16)
+                time.sleep(0.20)
 
             return True, f"Đã gửi sang {chosen_label} ({sent_method})"
         except Exception as exc:
             return False, f"Lỗi gửi Copilot: {exc}"
         finally:
-            if restore_focus and prev_hwnd:
+            if restore_focus and prev_hwnd and prev_hwnd != chosen_hwnd:
                 _restore_foreground_hwnd(prev_hwnd)
             if prev_clip is not None:
                 time.sleep(0.08)
@@ -471,27 +728,48 @@ class CopilotBatchDispatcher:
         with self._lock:
             return len(self._pending)
 
-    def copy_pending_to_clipboard(self) -> Tuple[bool, str]:
+    def copy_pending_to_clipboard(self, fallback_lines: Optional[List[PendingCaptionLine]] = None) -> Tuple[bool, str]:
         with self._lock:
-            if not self._pending:
-                return False, "Chưa có câu sub mới nào để copy."
-            batch = list(self._pending)
-            self._pending.clear()
-            self._last_flush_ts = time.monotonic()
+            if self._pending:
+                batch = list(self._pending)
+                self._pending.clear()
+                self._last_flush_ts = time.monotonic()
+            elif fallback_lines:
+                batch = list(fallback_lines)
+            else:
+                msg = "⚠ Chưa có câu sub mới nào để copy."
+                self.on_status(msg)
+                return False, msg
         payload = format_copilot_batch(batch)
         if set_clipboard_text(payload):
             msg = f"📋 Đã copy {len(batch)} câu kèm prompt vào Clipboard (Ctrl+V để dán)."
             self.on_status(msg)
             return True, msg
-        return False, "Không ghi được vào Clipboard."
+        msg = "⚠ Không ghi được vào Clipboard."
+        self.on_status(msg)
+        return False, msg
 
-    def flush_now(self, *, ignore_idle_guard: bool = True) -> Tuple[bool, str]:
+    def flush_now(
+        self,
+        *,
+        ignore_idle_guard: bool = True,
+        fallback_lines: Optional[List[PendingCaptionLine]] = None,
+    ) -> Tuple[bool, str]:
+        from_pending = True
         with self._lock:
             if self._sending:
-                return False, "Đang gửi lượt trước..."
-            if not self._pending:
-                return False, "Chưa có câu sub mới để gửi."
-            batch = list(self._pending)
+                msg = "⏳ Đang gửi lượt trước..."
+                self.on_status(msg)
+                return False, msg
+            if self._pending:
+                batch = list(self._pending)
+            elif fallback_lines:
+                batch = list(fallback_lines)
+                from_pending = False
+            else:
+                msg = "⚠ Chưa có câu sub mới để gửi — hãy nói vào Mic hoặc bật Live Captions Teams."
+                self.on_status(msg)
+                return False, msg
             self._sending = True
 
         try:
@@ -505,11 +783,14 @@ class CopilotBatchDispatcher:
                 target_label=self.target_label,
                 auto_submit=self.auto_submit,
                 restore_focus=True,
+                auto_launch=True,
+                on_progress=self.on_status,
             )
             if ok:
                 with self._lock:
-                    # Drop only the lines we sent (keep any newly arrived lines during paste!)
-                    self._pending = self._pending[len(batch) :]
+                    if from_pending:
+                        # Drop only the lines we sent (keep any newly arrived lines during paste!)
+                        self._pending = self._pending[len(batch) :]
                     self._last_flush_ts = time.monotonic()
                     self.total_batches_sent += 1
                 status = f"✅ {msg} ({len(batch)} câu · tổng {self.total_batches_sent} lượt)"

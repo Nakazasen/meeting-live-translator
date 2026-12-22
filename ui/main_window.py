@@ -12,7 +12,7 @@ from typing import Optional
 
 import customtkinter as ctk
 
-from core.copilot_bridge import CopilotBatchDispatcher, discover_copilot_targets
+from core.copilot_bridge import CopilotBatchDispatcher, PendingCaptionLine, discover_copilot_targets
 from core.settings_store import AppSettings, load_settings, save_settings
 from core.teams_caption_reader import CaptionCommitEvent, TeamsCaptionReader
 from core.transcript_logger import TranscriptLogger
@@ -1009,15 +1009,16 @@ class LiveTranslatorWindow(ctk.CTk):
             self.copilot_btn.configure(text="Copilot", fg_color="#21262D", hover_color="#30363D", text_color="#A5D6FF")
             self.copilot_bar.grid_remove()
 
-    def _refresh_copilot_targets(self) -> None:
+    def _refresh_copilot_targets(self, *, quiet: bool = False) -> None:
         def _scan() -> None:
             targets = discover_copilot_targets()
             names = [t.label for t in targets]
             self._push_ui(("copilot_targets", names))
-            if names:
-                self._push_ui(("copilot_status", f"🤖 Đã thấy {len(names)} cửa sổ Copilot: {', '.join(names[:2])}"))
-            else:
-                self._push_ui(("copilot_status", "⚠ Chưa thấy cửa sổ Copilot (mở app Copilot hoặc panel Copilot trong Teams)"))
+            if not quiet:
+                if names:
+                    self._push_ui(("copilot_status", f"🤖 Đã thấy {len(names)} cửa sổ Copilot: {', '.join(names[:2])}"))
+                else:
+                    self._push_ui(("copilot_status", "⚠ Chưa thấy cửa sổ Copilot (sẽ tự mở Copilot App khi gửi)"))
 
         threading.Thread(target=_scan, daemon=True).start()
 
@@ -1035,11 +1036,30 @@ class LiveTranslatorWindow(ctk.CTk):
             self.copilot_dispatcher.interval_seconds = sec
             self.meta_label.configure(text=f"🤖 Copilot: tự gom & gửi mỗi {sec}s (khi Copilot rảnh)")
 
+    def _recent_visible_caption_lines(self, limit: int = 10) -> list[PendingCaptionLine]:
+        lines: list[PendingCaptionLine] = []
+        for r in self.app_state.records[-limit:]:
+            if r.is_noise:
+                continue
+            txt = (r.source or r.vi or "").strip()
+            if txt and txt != "⏳ Đang dịch...":
+                lines.append(PendingCaptionLine(time=r.time, speaker=format_speaker_short(r.speaker), text=txt))
+        return lines
+
     def _copilot_send_now(self) -> None:
-        threading.Thread(target=lambda: self.copilot_dispatcher.flush_now(ignore_idle_guard=True), daemon=True).start()
+        fallback = self._recent_visible_caption_lines(limit=10)
+        self.meta_label.configure(text="🚀 Đang gửi sang Copilot...")
+
+        def _work() -> None:
+            ok, _ = self.copilot_dispatcher.flush_now(ignore_idle_guard=True, fallback_lines=fallback)
+            if ok:
+                self._refresh_copilot_targets(quiet=True)
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _copilot_copy_now(self) -> None:
-        self.copilot_dispatcher.copy_pending_to_clipboard()
+        fallback = self._recent_visible_caption_lines(limit=10)
+        self.copilot_dispatcher.copy_pending_to_clipboard(fallback_lines=fallback)
 
     def _on_model_changed(self, selected_label: str) -> None:
         if selected_label == COPILOT_MODE_LABEL:
