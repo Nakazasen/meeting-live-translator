@@ -62,6 +62,8 @@ class LiveTranslatorWindow(ctk.CTk):
         self.translator: Optional[LiveTranslatorEngine] = None
         self.reader = None
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="TranslateWorker")
+        self._reader_lock = threading.Lock()
+        self._reader_gen: int = 0
         self._closing = False
         self._last_rendered_speaker: str = ""
         self._audio_level: float = 0.0
@@ -526,61 +528,85 @@ class LiveTranslatorWindow(ctk.CTk):
 
         threading.Thread(target=_work, name="BgUpdateCheck", daemon=True).start()
 
-    def _start_reader(self, mode: str) -> None:
-        if self.reader is not None:
-            try:
-                self.reader.stop()
-            except Exception:
-                pass
-            self.reader = None
+    def _start_reader(self, mode: str, expected_gen: Optional[int] = None) -> None:
+        with self._reader_lock:
+            if expected_gen is not None and expected_gen != self._reader_gen:
+                return
+            my_gen = self._reader_gen
+            if self.reader is not None:
+                try:
+                    self.reader.stop()
+                except Exception:
+                    pass
+                self.reader = None
 
-        self.app_state.source_mode = mode
-        if self.translator is not None:
-            domain = "meeting" if mode in ("teams", "groq_audio") else "general"
-            self.translator.set_context_mode(domain_mode=domain, meeting_title="", clear_history=True)
-        if mode == "teams":
-            self._push_ui(("level", 0.0))
-            self.reader = TeamsCaptionReader(
-                on_commit=self._handle_caption_commit,
-                on_draft=self._handle_draft,
-                on_status=self._handle_status,
-            )
-        elif mode == "groq_audio":
-            self.reader = WasapiWhisperReader(
-                on_commit=self._handle_caption_commit,
-                on_draft=self._handle_draft,
-                on_status=self._handle_status,
-                groq_api_key=self.settings.groq_api_key,
-                on_level=self._handle_level,
-                audio_source="loopback",
-                stt_backend="groq",
-                source_language="auto",
-            )
-        elif mode == "live_mic":
-            self.reader = WasapiWhisperReader(
-                on_commit=self._handle_caption_commit,
-                on_draft=self._handle_draft,
-                on_status=self._handle_status,
-                groq_api_key=self.settings.groq_api_key,
-                on_level=self._handle_level,
-                audio_source="microphone",
-                stt_backend="groq",
-                source_language="auto",
-            )
-        else:
-            self.reader = WasapiWhisperReader(
-                on_commit=self._handle_caption_commit,
-                on_draft=self._handle_draft,
-                on_status=self._handle_status,
-                groq_api_key=self.settings.groq_api_key,
-                on_level=self._handle_level,
-                audio_source="microphone",
-                stt_backend="offline",
-                whisper_model_name="base",
-                source_language="auto",
-            )
-        self.reader.set_paused(self.app_state.is_paused)
-        self.reader.start()
+            if self._closing or my_gen != self._reader_gen:
+                return
+
+            self.app_state.source_mode = mode
+            if self.translator is not None:
+                domain = "meeting" if mode in ("teams", "groq_audio") else "general"
+                self.translator.set_context_mode(domain_mode=domain, meeting_title="", clear_history=True)
+
+            def _guarded_commit(evt: CaptionCommitEvent, g: int = my_gen) -> None:
+                if g == self._reader_gen:
+                    self._handle_caption_commit(evt)
+
+            def _guarded_draft(sp: str, tx: str, g: int = my_gen) -> None:
+                if g == self._reader_gen:
+                    self._handle_draft(sp, tx)
+
+            def _guarded_status(lv: str, msg: str, g: int = my_gen) -> None:
+                if g == self._reader_gen:
+                    self._handle_status(lv, msg)
+
+            def _guarded_level(lvl: float, g: int = my_gen) -> None:
+                if g == self._reader_gen:
+                    self._handle_level(lvl)
+
+            if mode == "teams":
+                self._push_ui(("level", 0.0))
+                self.reader = TeamsCaptionReader(
+                    on_commit=_guarded_commit,
+                    on_draft=_guarded_draft,
+                    on_status=_guarded_status,
+                )
+            elif mode == "groq_audio":
+                self.reader = WasapiWhisperReader(
+                    on_commit=_guarded_commit,
+                    on_draft=_guarded_draft,
+                    on_status=_guarded_status,
+                    groq_api_key=self.settings.groq_api_key,
+                    on_level=_guarded_level,
+                    audio_source="loopback",
+                    stt_backend="groq",
+                    source_language="auto",
+                )
+            elif mode == "live_mic":
+                self.reader = WasapiWhisperReader(
+                    on_commit=_guarded_commit,
+                    on_draft=_guarded_draft,
+                    on_status=_guarded_status,
+                    groq_api_key=self.settings.groq_api_key,
+                    on_level=_guarded_level,
+                    audio_source="microphone",
+                    stt_backend="groq",
+                    source_language="auto",
+                )
+            else:
+                self.reader = WasapiWhisperReader(
+                    on_commit=_guarded_commit,
+                    on_draft=_guarded_draft,
+                    on_status=_guarded_status,
+                    groq_api_key=self.settings.groq_api_key,
+                    on_level=_guarded_level,
+                    audio_source="microphone",
+                    stt_backend="offline",
+                    whisper_model_name="base",
+                    source_language="auto",
+                )
+            self.reader.set_paused(self.app_state.is_paused)
+            self.reader.start()
 
     def _handle_level(self, level: float) -> None:
         self._push_ui(("level", level))
@@ -849,7 +875,9 @@ class LiveTranslatorWindow(ctk.CTk):
             self._push_ui(("models_ready", labels or ["Chưa có API Key"], self.translator.get_preferred_label()))
             self.meta_label.configure(text=f"Đã lưu API Key · Model: {self.translator.get_preferred_label()}")
         if self.app_state.source_mode in ("groq_audio", "live_mic"):
-            threading.Thread(target=self._start_reader, args=(self.app_state.source_mode,), daemon=True).start()
+            self._reader_gen += 1
+            gen = self._reader_gen
+            threading.Thread(target=self._start_reader, args=(self.app_state.source_mode, gen), daemon=True).start()
 
     def _on_source_changed(self, value: str) -> None:
         mode = {
@@ -858,10 +886,13 @@ class LiveTranslatorWindow(ctk.CTk):
             "Mic sống": "live_mic",
             "Offline": "offline_audio",
         }.get(value, "teams")
-        if mode != self.app_state.source_mode:
-            self.empty_cta.place_forget()
-            self._push_ui(("status", "loading", f"Đang chuyển → {value}..."))
-            threading.Thread(target=self._start_reader, args=(mode,), daemon=True).start()
+        # Update generation & source_mode synchronously on UI thread so fast tab clicks never drop or race
+        self._reader_gen += 1
+        gen = self._reader_gen
+        self.app_state.source_mode = mode
+        self.empty_cta.place_forget()
+        self._push_ui(("status", "loading", f"Đang chuyển → {value}..."))
+        threading.Thread(target=self._start_reader, args=(mode, gen), daemon=True).start()
 
     def _shortcut_live_mic(self) -> None:
         if self.app_state.source_mode == "live_mic":
