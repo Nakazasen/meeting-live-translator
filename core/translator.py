@@ -93,18 +93,52 @@ def build_routes_from_settings(settings: AppSettings) -> List[ProviderRoute]:
         base = settings.custom_base_url.strip().rstrip("/")
         chat_url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         extra: Dict[str, object] = {"reasoning_effort": "off"} if settings.custom_reasoning_off else {}
-        label = settings.custom_label.strip() or settings.custom_model.strip().split("/")[-1]
-        routes.append(
-            ProviderRoute(
-                route_id="custom_llm",
-                label=label,
-                name="custom",
-                model=settings.custom_model.strip(),
-                url=chat_url,
-                api_key=settings.custom_api_key.strip(),
-                extra_body=extra,
+        custom_key = settings.custom_api_key.strip()
+
+        # Support comma-separated custom models plus automatic Command Code DeepSeek V4.1 fast/ultrafast tiers
+        raw_models = [m.strip() for m in settings.custom_model.split(",") if m.strip()]
+        seen_models = set()
+        for idx, mid in enumerate(raw_models):
+            if mid in seen_models:
+                continue
+            seen_models.add(mid)
+            if idx == 0 and settings.custom_label.strip():
+                lbl = settings.custom_label.strip()
+            else:
+                lbl = mid.split("/")[-1]
+            routes.append(
+                ProviderRoute(
+                    route_id="custom_llm" if idx == 0 else f"custom_llm_{idx}",
+                    label=lbl,
+                    name="custom",
+                    model=mid,
+                    url=chat_url,
+                    api_key=custom_key,
+                    extra_body=extra,
+                )
             )
-        )
+
+        if "commandcode.ai" in base.lower():
+            cc_deepseek_tiers = [
+                ("cc_ds41_ultrafast", "DeepSeek 4.1 Ultrafast (~0.8s)", "deepseek/deepseek-v4.1-flash-ultrafast"),
+                ("cc_ds41_fast", "DeepSeek 4.1 Fast (~0.65s)", "deepseek/deepseek-v4.1-flash-fast"),
+                ("cc_ds41_flash", "DeepSeek 4.1 Flash (~1.5s)", "deepseek/deepseek-v4.1-flash"),
+            ]
+            for rid, lbl, mid in cc_deepseek_tiers:
+                if mid in seen_models:
+                    continue
+                seen_models.add(mid)
+                routes.append(
+                    ProviderRoute(
+                        route_id=rid,
+                        label=lbl,
+                        name="custom",
+                        model=mid,
+                        url=chat_url,
+                        api_key=custom_key,
+                        extra_body=extra,
+                    )
+                )
 
     # 2. NVIDIA NIM (all verified live fast chat models < 1s warm latency)
     if settings.nvidia_api_key.strip():
