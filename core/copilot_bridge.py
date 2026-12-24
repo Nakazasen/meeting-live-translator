@@ -696,6 +696,7 @@ class CopilotSendResult:
     chat_id: Optional[str] = None
     chat_title: str = ""
     code: str = ""  # "OK" | "BUSY" | "USER_USING_COPILOT" | "DRAFT_PROTECTED" | "ERROR"
+    before_chat_ids: Tuple[str, ...] = ()
 
 
 def paste_and_send_to_copilot(
@@ -706,6 +707,8 @@ def paste_and_send_to_copilot(
     restore_focus: bool = True,
     auto_launch: bool = True,
     session_chat_id: Optional[str] = None,
+    session_started: bool = False,
+    before_session_chat_ids: Optional[set] = None,
     ensure_dedicated_chat: bool = True,
     allow_if_copilot_foreground: bool = True,
     on_progress: Optional[Callable[[str], None]] = None,
@@ -718,6 +721,8 @@ def paste_and_send_to_copilot(
         restore_focus=restore_focus,
         auto_launch=auto_launch,
         session_chat_id=session_chat_id,
+        session_started=session_started,
+        before_session_chat_ids=before_session_chat_ids,
         ensure_dedicated_chat=ensure_dedicated_chat,
         allow_if_copilot_foreground=allow_if_copilot_foreground,
         on_progress=on_progress,
@@ -733,6 +738,8 @@ def send_to_copilot_session(
     restore_focus: bool = True,
     auto_launch: bool = True,
     session_chat_id: Optional[str] = None,
+    session_started: bool = False,
+    before_session_chat_ids: Optional[set] = None,
     ensure_dedicated_chat: bool = True,
     allow_if_copilot_foreground: bool = True,
     on_progress: Optional[Callable[[str], None]] = None,
@@ -778,15 +785,15 @@ def send_to_copilot_session(
         resolved_chat_id = session_chat_id
         resolved_chat_title = ""
         created_fresh_chat = False
-        before_chat_ids: set = set()
+        before_chat_ids: set = set(before_session_chat_ids or ())
 
         # ---- Dedicated Conversation Routing (100% in background via UIA InvokePattern before touching focus!) ----
         if ensure_dedicated_chat and is_copilot_app:
             new_link, chats, active_id = _ensure_copilot_sidebar_open(auto, chosen_win)
-            before_chat_ids = {c.chat_id for c in chats}
 
-            # Case 1: First batch of session -> must be in a brand-new blank chat, NEVER pollute user's current chat
-            if not resolved_chat_id:
+            # Case 1: VERY FIRST batch of session ONLY -> open ONE brand-new blank chat, never pollute old chats
+            if (not session_started) and (not resolved_chat_id):
+                before_chat_ids = {c.chat_id for c in chats}
                 existing_draft = _read_editor_text(chosen_ed)
                 if existing_draft:
                     return CopilotSendResult(
@@ -820,9 +827,33 @@ def send_to_copilot_session(
                             chosen_ed = fresh_ed
                 created_fresh_chat = True
 
-            # Case 2: Follow-up batch -> stay pinned to our dedicated `session_chat_id`!
+            # Case 2: Subsequent batch (#2, #3, ...) -> NEVER click New; stay in (or lazily lock) Batch #1's chat!
             else:
-                if active_id != resolved_chat_id:
+                # Subcase 2a: Batch #1's chat title/UUID appeared lazily in sidebar AFTER Batch #1 returned
+                if not resolved_chat_id:
+                    if active_id and active_id not in before_chat_ids:
+                        resolved_chat_id = active_id
+                        matched = next((c for c in chats if c.chat_id == active_id), None)
+                        if matched:
+                            resolved_chat_title = matched.title
+                    else:
+                        # Find the newly created chat that wasn't present before Batch #1
+                        newly_created = next((c for c in chats if c.chat_id not in before_chat_ids), None)
+                        if newly_created is not None:
+                            resolved_chat_id = newly_created.chat_id
+                            resolved_chat_title = newly_created.title
+                        elif active_id is None:
+                            # Still on the exact same fresh chat (Copilot hasn't listed it in Recent yet) -> stay here!
+                            created_fresh_chat = True
+                        else:
+                            return CopilotSendResult(
+                                False,
+                                "Không thấy cuộc trò chuyện phiên dịch vừa tạo (hãy bấm 🆕 Mới nếu muốn tạo chat mới).",
+                                code="ERROR",
+                            )
+
+                # Subcase 2b: We have a locked `resolved_chat_id` -> switch back if user opened another chat
+                if resolved_chat_id and active_id != resolved_chat_id:
                     existing_draft = _read_editor_text(chosen_ed)
                     if existing_draft:
                         return CopilotSendResult(
@@ -832,42 +863,36 @@ def send_to_copilot_session(
                             code="DRAFT_PROTECTED",
                         )
                     target_link = next((c for c in chats if c.chat_id == resolved_chat_id), None)
-                    if target_link is not None:
-                        resolved_chat_title = target_link.title
-                        if on_progress:
-                            on_progress(f"↩ Đang quay lại cuộc trò chuyện phiên dịch ({target_link.title[:28]})...")
-                        if not _invoke_link_in_background(target_link.control):
-                            return CopilotSendResult(
-                                False,
-                                "Không chuyển về được cuộc trò chuyện phiên dịch trong Copilot.",
-                                chat_id=resolved_chat_id,
-                                code="ERROR",
-                            )
-                        deadline = time.monotonic() + 4.0
-                        while time.monotonic() < deadline:
-                            time.sleep(0.30)
-                            _, _, cur_id = _scan_copilot_sidebar(auto, chosen_win)
-                            ed_now = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
-                            if cur_id == resolved_chat_id and ed_now is not None:
-                                chosen_ed = ed_now
-                                break
-                        else:
-                            ed_now = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
-                            if ed_now is not None:
-                                chosen_ed = ed_now
+                    if target_link is None:
+                        return CopilotSendResult(
+                            False,
+                            "Không tìm thấy cuộc trò chuyện phiên dịch đã ghim trong thanh bên (bấm 🆕 Mới để mở chat mới).",
+                            chat_id=resolved_chat_id,
+                            code="ERROR",
+                        )
+                    resolved_chat_title = target_link.title
+                    if on_progress:
+                        on_progress(f"↩ Đang quay lại cuộc trò chuyện phiên dịch ({target_link.title[:28]})...")
+                    if not _invoke_link_in_background(target_link.control):
+                        return CopilotSendResult(
+                            False,
+                            "Không chuyển về được cuộc trò chuyện phiên dịch trong Copilot.",
+                            chat_id=resolved_chat_id,
+                            code="ERROR",
+                        )
+                    deadline = time.monotonic() + 4.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.30)
+                        _, _, cur_id = _scan_copilot_sidebar(auto, chosen_win)
+                        ed_now = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                        if cur_id == resolved_chat_id and ed_now is not None:
+                            chosen_ed = ed_now
+                            break
                     else:
-                        # Dedicated thread was deleted by user -> cleanly start a fresh New chat instead of polluting random chat
-                        if active_id is not None and new_link is not None:
-                            if on_progress:
-                                on_progress("🆕 Phiên chat cũ không còn — đang mở cuộc trò chuyện Copilot mới...")
-                            _invoke_link_in_background(new_link)
-                            time.sleep(0.8)
-                            fresh_ed = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
-                            if fresh_ed is not None:
-                                chosen_ed = fresh_ed
-                        resolved_chat_id = None
-                        created_fresh_chat = True
-                else:
+                        ed_now = _find_copilot_editor_in_window(chosen_win, chosen_win.Name or "Copilot")
+                        if ed_now is not None:
+                            chosen_ed = ed_now
+                elif resolved_chat_id:
                     matched = next((c for c in chats if c.chat_id == resolved_chat_id), None)
                     if matched:
                         resolved_chat_title = matched.title
@@ -959,9 +984,9 @@ def send_to_copilot_session(
                 time.sleep(0.06)
                 set_clipboard_text(prev_clip)
 
-        # In background (user already back in their window!), capture the new dedicated chat UUID for follow-up batches
-        if auto_submit and created_fresh_chat and is_copilot_app and ensure_dedicated_chat:
-            new_id, new_title = _detect_new_session_chat_id(auto, chosen_win, before_chat_ids, timeout=5.0)
+        # Briefly poll in background for newly assigned UUID; if Copilot takes longer to title it, Batch #2 lazily locks it!
+        if auto_submit and created_fresh_chat and not resolved_chat_id and is_copilot_app and ensure_dedicated_chat:
+            new_id, new_title = _detect_new_session_chat_id(auto, chosen_win, before_chat_ids, timeout=2.2)
             if new_id:
                 resolved_chat_id = new_id
                 resolved_chat_title = new_title
@@ -973,6 +998,7 @@ def send_to_copilot_session(
             chat_id=resolved_chat_id,
             chat_title=resolved_chat_title,
             code="OK",
+            before_chat_ids=tuple(sorted(before_chat_ids)),
         )
 
 
@@ -1011,6 +1037,8 @@ class CopilotBatchDispatcher:
         self.session_chat_id: Optional[str] = None
         self.session_chat_title: str = ""
         self._session_batch_count: int = 0
+        self._session_started: bool = False
+        self._before_session_chat_ids: set[str] = set()
 
     def reset_session_chat(self) -> None:
         """Detach from the current Copilot conversation so the next batch starts a brand-new Copilot chat."""
@@ -1018,6 +1046,8 @@ class CopilotBatchDispatcher:
             self.session_chat_id = None
             self.session_chat_title = ""
             self._session_batch_count = 0
+            self._session_started = False
+            self._before_session_chat_ids.clear()
         if self.enabled:
             self.on_status("🆕 Đã đặt phiên Copilot mới — lần gửi tới sẽ tự mở cuộc trò chuyện mới.")
 
@@ -1098,7 +1128,9 @@ class CopilotBatchDispatcher:
                 self.on_status(msg)
                 return False, msg
             cur_chat_id = self.session_chat_id
-            is_followup = self._session_batch_count > 0 and cur_chat_id is not None
+            cur_started = self._session_started
+            cur_before_ids = set(self._before_session_chat_ids)
+            is_followup = cur_started
             self._sending = True
 
         try:
@@ -1115,6 +1147,8 @@ class CopilotBatchDispatcher:
                 restore_focus=True,
                 auto_launch=True,
                 session_chat_id=cur_chat_id,
+                session_started=cur_started,
+                before_session_chat_ids=cur_before_ids,
                 ensure_dedicated_chat=True,
                 allow_if_copilot_foreground=ignore_idle_guard,
                 on_progress=self.on_status,
@@ -1124,6 +1158,9 @@ class CopilotBatchDispatcher:
                     if from_pending:
                         # Drop only the lines we sent (keep any newly arrived lines during paste!)
                         self._pending = self._pending[len(batch) :]
+                    self._session_started = True
+                    if res.before_chat_ids and not self._before_session_chat_ids:
+                        self._before_session_chat_ids = set(res.before_chat_ids)
                     if res.chat_id:
                         self.session_chat_id = res.chat_id
                     if res.chat_title:

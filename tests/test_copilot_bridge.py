@@ -122,6 +122,60 @@ def test_dedicated_session_chat_pinning_and_draft_protection(monkeypatch) -> Non
     assert disp.session_chat_id is None
 
 
+def test_delayed_uuid_from_batch1_never_opens_second_new_chat(monkeypatch) -> None:
+    """Regression test: when M365 Copilot takes >5s to title Batch #1's chat, Batch #2 must stay in Batch #1's chat."""
+    import core.copilot_bridge as cb
+
+    calls = []
+
+    def fake_send(payload, **kwargs):
+        calls.append((payload, kwargs))
+        if len(calls) == 1:
+            # Batch 1 succeeds BEFORE Copilot finishes adding the new UUID to Recent sidebar -> chat_id=None
+            return cb.CopilotSendResult(
+                True,
+                "Đã gửi sang Copilot App",
+                chat_id=None,
+                chat_title="",
+                code="OK",
+                before_chat_ids=("old-chat-1", "old-chat-2"),
+            )
+        # Batch 2 lazily discovers and locks the UUID created by Batch 1
+        return cb.CopilotSendResult(
+            True,
+            "Đã gửi sang Copilot App · [Dịch phụ đề]",
+            chat_id="new-session-uuid",
+            chat_title="Dịch phụ đề",
+            code="OK",
+        )
+
+    monkeypatch.setattr(cb, "send_to_copilot_session", fake_send)
+    disp = CopilotBatchDispatcher(on_status=lambda _s: None, interval_seconds=15)
+    disp.enabled = True
+
+    disp.enqueue("09:10:00", "Speaker A", "First line")
+    ok1, _ = disp.flush_now(ignore_idle_guard=True)
+    assert ok1
+    assert calls[0][1]["session_started"] is False
+    assert "Cuộc trò chuyện mới" in calls[0][0]
+    assert disp.session_chat_id is None  # Still delayed!
+
+    disp.enqueue("09:10:20", "Speaker A", "Second line")
+    ok2, _ = disp.flush_now(ignore_idle_guard=True)
+    assert ok2
+    # Must pass session_started=True + before_session_chat_ids so send_to_copilot_session NEVER clicks New again!
+    assert calls[1][1]["session_started"] is True
+    assert calls[1][1]["before_session_chat_ids"] == {"old-chat-1", "old-chat-2"}
+    assert "Tiếp tục dịch" in calls[1][0]
+    assert disp.session_chat_id == "new-session-uuid"
+
+    disp.enqueue("09:10:40", "Speaker A", "Third line")
+    ok3, _ = disp.flush_now(ignore_idle_guard=True)
+    assert ok3
+    assert calls[2][1]["session_started"] is True
+    assert calls[2][1]["session_chat_id"] == "new-session-uuid"
+
+
 def test_discover_installed_copilot_aumids_returns_list() -> None:
     res = discover_installed_copilot_aumids()
     assert isinstance(res, list)
